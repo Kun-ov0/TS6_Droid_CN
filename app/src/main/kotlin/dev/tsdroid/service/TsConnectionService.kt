@@ -18,6 +18,7 @@ import android.os.LocaleList
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.widget.RemoteViews
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
@@ -595,17 +596,30 @@ class TsConnectionService : LifecycleService() {
         val micLabel = ctx.getString(if (micMuted) R.string.unmute_mic else R.string.mute_mic)
         val outputLabel = ctx.getString(if (outputMuted) R.string.notif_output_on else R.string.notif_output_off)
 
+        // 自定义通知布局：小米（澎湃OS）等国产 ROM 的经典样式通知栏不渲染标准
+        // 操作按钮，但会完整渲染 RemoteViews。三个控制按键直接做进内容里，
+        // 折叠态与展开态使用同一布局，等效于"默认展开"，任何样式下都可直接控制。
+        val views = RemoteViews(packageName, R.layout.notification_status)
+        views.setImageViewResource(R.id.notif_icon, applicationInfo.icon)
+        views.setTextViewText(R.id.notif_title, title)
+        views.setTextViewText(R.id.notif_text, text)
+        views.setTextViewText(R.id.notif_action_mic, micLabel)
+        views.setTextViewText(R.id.notif_action_output, outputLabel)
+        views.setTextViewText(R.id.notif_action_disconnect, ctx.getString(R.string.disconnect))
+        views.setOnClickPendingIntent(R.id.notif_action_mic, muteIntent)
+        views.setOnClickPendingIntent(R.id.notif_action_output, outputIntent)
+        views.setOnClickPendingIntent(R.id.notif_action_disconnect, disconnectIntent)
+
         return NotificationCompat.Builder(this, TsDroidApp.CHANNEL_ID_CONNECTION)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            // Title/text 仅作为低性能场景（手环 / AOD）的降级内容，正常渲染走自定义布局
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContent(views)
+            .setCustomBigContentView(views)
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(0, micLabel, muteIntent)
-            .addAction(0, outputLabel, outputIntent)
-            .addAction(0, ctx.getString(R.string.disconnect), disconnectIntent)
             .build()
     }
 

@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 前台服务通知的自定义布局。
+     小米（澎湃OS）等国产 ROM 的「经典样式」通知栏不渲染标准通知的操作按钮，
+     但会完整渲染自定义 RemoteViews —— 因此把三个控制按键直接做进内容里，
+     并让折叠态与展开态使用同一布局，等效于"默认展开"。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingStart="16dp"
+    android:paddingEnd="16dp"
+    android:paddingTop="14dp"
+    android:paddingBottom="10dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <ImageView
+            android:id="@+id/notif_icon"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:contentDescription="@string/app_name" />
+
+        <TextView
+            android:id="@+id/notif_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="10dp"
+            android:maxLines="1"
+            android:ellipsize="end"
+            style="@android:style/TextAppearance.Material.Notification.Title" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/notif_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:maxLines="2"
+        android:ellipsize="end"
+        style="@android:style/TextAppearance.Material.Notification" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/notif_action_mic"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:background="@drawable/notif_action_bg"
+            android:textSize="13sp"
+            android:textColor="#FFC9C9C9"
+            android:maxLines="1"
+            android:ellipsize="end"
+            android:paddingTop="7dp"
+            android:paddingBottom="7dp" />
+
+        <TextView
+            android:id="@+id/notif_action_output"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:gravity="center"
+            android:background="@drawable/notif_action_bg"
+            android:textSize="13sp"
+            android:textColor="#FFC9C9C9"
+            android:maxLines="1"
+            android:ellipsize="end"
+            android:paddingTop="7dp"
+            android:paddingBottom="7dp" />
+
+        <TextView
+            android:id="@+id/notif_action_disconnect"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:gravity="center"
+            android:background="@drawable/notif_action_bg"
+            android:textSize="13sp"
+            android:textColor="#FFC9C9C9"
+            android:maxLines="1"
+            android:ellipsize="end"
+            android:paddingTop="7dp"
+            android:paddingBottom="7dp" />
+    </LinearLayout>
+</LinearLayout>
