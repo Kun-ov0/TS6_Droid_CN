@@ -5,7 +5,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
-import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.graphics.ImageBitmap
@@ -174,16 +173,6 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
         _error.value = null
 
         val context = getApplication<Application>()
-
-        // Check for overlay permission before starting the service
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-            _connectionState.value = ConnectionState.DISCONNECTED
-            _error.value = context.getString(R.string.error_overlay_permission_required)
-            val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:${context.packageName}"))
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            return
-        }
 
         try {
             val intent = Intent(context, TsConnectionService::class.java)

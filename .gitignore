@@ -24,6 +24,9 @@ app/src/main/jniLibs/*
 # Local signing credentials (CI passes them as environment variables instead)
 keystore.properties
 
+# Local APK output folder
+Release/
+
 # OS
 .DS_Store
 Thumbs.db

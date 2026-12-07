@@ -18,7 +18,6 @@ private val KEY_MIC_GAIN = floatPreferencesKey("mic_gain")
 private val KEY_SHOW_LINK_THUMBNAILS = booleanPreferencesKey("show_link_thumbnails")
 private val KEY_AUTO_LOAD_IMAGES = booleanPreferencesKey("auto_load_images")
 private val KEY_LANGUAGE = stringPreferencesKey("language")
-private val KEY_ENABLE_FLOATING_WINDOW = booleanPreferencesKey("enable_floating_window")
 private val KEY_ANIME_BACKGROUND = booleanPreferencesKey("anime_background")
 private val KEY_NOISE_SUPPRESSION = booleanPreferencesKey("noise_suppression")
 // Legacy key (this fork stored a plain PTT boolean before microphone modes
@@ -48,9 +47,6 @@ class SettingsStore(private val context: Context) {
     val language: Flow<String> = context.settingsDataStore.data
         .map { it[KEY_LANGUAGE] ?: "zh" }
 
-    val enableFloatingWindow: Flow<Boolean> = context.settingsDataStore.data
-        .map { it[KEY_ENABLE_FLOATING_WINDOW] ?: true }
-
     /**
      * Off by default: the app is a normal Material surface until the user asks for the wallpaper,
      * which also keeps the first launch free of a network fetch for an image.
@@ -76,10 +72,6 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setLanguage(language: String) {
         context.settingsDataStore.edit { it[KEY_LANGUAGE] = language }
-    }
-
-    suspend fun setEnableFloatingWindow(enabled: Boolean) {
-        context.settingsDataStore.edit { it[KEY_ENABLE_FLOATING_WINDOW] = enabled }
     }
 
     suspend fun setAnimeBackground(enabled: Boolean) {

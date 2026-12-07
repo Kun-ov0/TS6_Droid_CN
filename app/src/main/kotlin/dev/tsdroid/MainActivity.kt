@@ -24,7 +24,6 @@ import dev.tsdroid.ui.component.CrashReportOverlay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import dev.tsdroid.service.TsConnectionService
 
 class MainActivity : ComponentActivity() {
 
@@ -87,19 +86,5 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    override fun onStart() {
-        super.onStart()
-        // The floating window exists for the time the app is *not* on screen: coming back hides it,
-        // and the service brings it back the next time the app goes away. The service decides on its
-        // own whether that is wanted (setting, permission, a live connection).
-        TsConnectionService.instance?.setAppInForeground(true)
-    }
-
-    override fun onStop() {
-        super.onStop()
-        if (isChangingConfigurations) return
-        TsConnectionService.instance?.setAppInForeground(false)
     }
 }

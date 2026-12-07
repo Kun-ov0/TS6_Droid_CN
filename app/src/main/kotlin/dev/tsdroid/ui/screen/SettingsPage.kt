@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -76,9 +75,6 @@ fun SettingsPage(
     val settingsStore = remember { SettingsStore(context) }
     val showLinkThumbnails by settingsStore.showLinkThumbnails.collectAsStateWithLifecycle(initialValue = false)
     val autoLoadImages by settingsStore.autoLoadImages.collectAsStateWithLifecycle(initialValue = false)
-    // Default matches the store default (enabled) so the switch does not
-    // flash off→on on first composition.
-    val enableFloatingWindow by settingsStore.enableFloatingWindow.collectAsStateWithLifecycle(initialValue = true)
     // Stays false: v2.1.5 turned the anime background off by default.
     val animeBackground by settingsStore.animeBackground.collectAsStateWithLifecycle(initialValue = false)
     val noiseSuppression by settingsStore.noiseSuppression.collectAsStateWithLifecycle(initialValue = true)
@@ -201,31 +197,6 @@ fun SettingsPage(
         ) {
             Column(modifier = Modifier.padding(vertical = 4.dp)) {
                 SettingsSectionTitle(stringResource(R.string.section_appearance))
-
-                // 悬浮窗
-                SettingsSwitchRow(
-                    label = stringResource(R.string.enable_floating_window),
-                    checked = enableFloatingWindow,
-                    onCheckedChange = { enabled ->
-                        scope.launch { settingsStore.setEnableFloatingWindow(enabled) }
-                        if (enabled && !canDrawOverlays(context)) {
-                            // The window cannot appear without this, and only the system settings can
-                            // grant it — so say why, and open that page. Previously the app asked for
-                            // it on the way to the background, where the prompt came out of nowhere.
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.overlay_permission_needed),
-                                Toast.LENGTH_LONG,
-                            ).show()
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}"),
-                                ),
-                            )
-                        }
-                    },
-                )
 
                 // 动漫背景
                 SettingsSwitchRow(
@@ -607,10 +578,6 @@ private fun LanguageOptionRow(
 }
 
 // ── 后台运行相关（电池优化 / 应用详情） ──
-
-/** Whether the app may draw over other apps, i.e. whether the floating window can appear at all. */
-private fun canDrawOverlays(context: Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
 private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
     val manager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false

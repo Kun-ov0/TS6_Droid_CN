@@ -342,9 +342,6 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     val autoLoadImages: StateFlow<Boolean> = settingsStore.autoLoadImages
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    val enableFloatingWindow: StateFlow<Boolean> = settingsStore.enableFloatingWindow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
-
     val animeBackground: StateFlow<Boolean> = settingsStore.animeBackground
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
@@ -1042,10 +1039,6 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setAutoLoadImages(enabled: Boolean) {
         viewModelScope.launch { settingsStore.setAutoLoadImages(enabled) }
-    }
-
-    fun setEnableFloatingWindow(enabled: Boolean) {
-        viewModelScope.launch { settingsStore.setEnableFloatingWindow(enabled) }
     }
 
     fun setAnimeBackground(enabled: Boolean) {

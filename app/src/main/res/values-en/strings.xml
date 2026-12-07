@@ -51,8 +51,6 @@
     <string name="gain_percent">%1$d%%</string>
     <string name="show_link_thumbnails">Video link thumbnails</string>
     <string name="auto_load_images">Auto-load images</string>
-    <string name="enable_floating_window">Enable floating window</string>
-    <string name="error_overlay_permission_required">Please grant the &quot;Display over other apps&quot; permission to use the floating window.</string>
     <string name="chat">Chat</string>
     <string name="push_to_talk">Push to talk</string>
     <string name="ptt">PTT</string>
@@ -79,20 +77,6 @@
     <string name="session_running_desc">The session keeps running in the background</string>
     <string name="back_to_session">Return to session</string>
     <string name="back_to_home">Back to home</string>
-    <string name="floating_overlay_offline">Not connected</string>
-    <string name="floating_overlay_no_channel">Not in a channel</string>
-    <string name="floating_overlay_members">%1$d here</string>
-    <string name="floating_overlay_channels">Channels</string>
-    <string name="floating_overlay_alone">You are alone in this channel</string>
-    <string name="floating_overlay_no_channels">No channels to switch to</string>
-    <string name="floating_overlay_open_app">Open the app</string>
-    <string name="floating_overlay_collapse">Collapse</string>
-    <string name="floating_overlay_push_to_talk">Hold to talk</string>
-    <string name="floating_overlay_muted">Muted</string>
-    <string name="floating_overlay_talking">Microphone open: you are talking</string>
-    <string name="floating_overlay_mic_not_working">The microphone is not working</string>
-    <string name="floating_overlay_deafened">Sound off</string>
-    <string name="overlay_permission_needed">The floating window needs the "display over other apps" permission</string>
     <string name="confirm">Confirm</string>
     <string name="custom_bg_title">Custom Background</string>
     <string name="custom_bg_upload">Choose from gallery</string>
@@ -203,6 +187,13 @@
     <!-- Notification -->
     <string name="notif_unmute">Unmute</string>
     <string name="notif_mute">Mute</string>
+    <string name="notif_status_channel">Channel: %1$s</string>
+    <string name="notif_status_speaking">%1$s is talking</string>
+    <string name="notif_status_speaking_whisper">%1$s is whispering</string>
+    <string name="notif_status_you_speaking">You are talking</string>
+    <string name="notif_status_mic_on">Microphone open</string>
+    <string name="notif_status_mic_muted">Microphone muted</string>
+    <string name="notif_status_output_muted">Sound off</string>
 
     <!-- ViewModel -->
     <string name="unknown_sender">Unknown</string>

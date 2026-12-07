@@ -51,7 +51,6 @@
     <string name="gain_percent">%1$d%%</string>
     <string name="show_link_thumbnails">Miniatures des liens vidéo</string>
     <string name="auto_load_images">Charger les images automatiquement</string>
-    <string name="enable_floating_window">Activer la fenêtre flottante</string>
     <string name="anime_background">Fond animé aléatoire</string>
     <string name="noise_suppression">Réduction de bruit du micro</string>
     <string name="chat">Chat</string>
@@ -80,20 +79,6 @@
     <string name="session_running_desc">La session continue en arrière-plan</string>
     <string name="back_to_session">Revenir à la session</string>
     <string name="back_to_home">Retour à l\'accueil</string>
-    <string name="floating_overlay_offline">Non connecté</string>
-    <string name="floating_overlay_no_channel">Dans aucun canal</string>
-    <string name="floating_overlay_members">%1$d ici</string>
-    <string name="floating_overlay_channels">Canaux</string>
-    <string name="floating_overlay_alone">Vous êtes seul dans ce canal</string>
-    <string name="floating_overlay_no_channels">Aucun canal où aller</string>
-    <string name="floating_overlay_open_app">Ouvrir l\'application</string>
-    <string name="floating_overlay_collapse">Réduire</string>
-    <string name="floating_overlay_push_to_talk">Appuyez pour parler</string>
-    <string name="floating_overlay_muted">Micro coupé</string>
-    <string name="floating_overlay_talking">Micro ouvert : vous parlez</string>
-    <string name="floating_overlay_mic_not_working">Le microphone ne fonctionne pas</string>
-    <string name="floating_overlay_deafened">Son coupé</string>
-    <string name="overlay_permission_needed">La fenêtre flottante nécessite l\'autorisation « afficher par-dessus les autres applications »</string>
     <string name="confirm">Confirmer</string>
     <string name="custom_bg_title">Fond d\'écran personnalisé</string>
     <string name="custom_bg_upload">Choisir dans la galerie</string>
@@ -204,6 +189,13 @@
     <!-- Notification -->
     <string name="notif_unmute">Réactiver</string>
     <string name="notif_mute">Mute</string>
+    <string name="notif_status_channel">Canal : %1$s</string>
+    <string name="notif_status_speaking">%1$s parle</string>
+    <string name="notif_status_speaking_whisper">%1$s vous chuchote</string>
+    <string name="notif_status_you_speaking">Vous parlez</string>
+    <string name="notif_status_mic_on">Micro ouvert</string>
+    <string name="notif_status_mic_muted">Micro coupé</string>
+    <string name="notif_status_output_muted">Son coupé</string>
 
     <!-- ViewModel -->
     <string name="unknown_sender">Inconnu</string>
@@ -212,7 +204,6 @@
     <string name="error_nickname_too_short">Le pseudo doit contenir au moins 3 caractères</string>
     <string name="connection_failed">Échec de la connexion</string>
     <string name="browse_failed">Échec du parcours des channels</string>
-    <string name="error_overlay_permission_required">Veuillez accorder l\'autorisation « Superposition » pour la fenêtre flottante</string>
     <string name="error_service_start_failed">Impossible de démarrer le service en arrière-plan</string>
     <string name="error_not_connected">Non connecté au serveur</string>
     <string name="download_failed">Échec du téléchargement</string>

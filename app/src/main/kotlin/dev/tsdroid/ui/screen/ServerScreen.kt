@@ -257,9 +257,6 @@ fun ServerScreen(
     }
     if (connectionState == ConnectionState.DISCONNECTED && !reconnectStatus.active) return
 
-    // The floating window is no longer driven from here: it belongs to the service, which shows it
-    // when the app goes to the background. See TsConnectionService.setAppInForeground.
-
     val totalUnread = unreadChannel + totalUnreadPrivate
     val serverAddressLabel by viewModel.serverAddressLabel.collectAsStateWithLifecycle()
 

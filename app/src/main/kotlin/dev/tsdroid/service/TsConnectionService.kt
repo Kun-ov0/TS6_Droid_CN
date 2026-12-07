@@ -1,22 +1,5 @@
 package dev.tsdroid.service
 
-import android.graphics.PixelFormat
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkRequest
-import android.os.Build
-import android.os.IBinder
-import android.os.PowerManager
-import android.os.SystemClock
-import android.provider.Settings
-import android.util.Log
-import android.view.Gravity
-import android.view.MotionEvent
-import android.widget.Toast
-import android.view.View
-import android.view.ViewConfiguration
-import android.view.WindowManager
-import android.view.inputmethod.InputMethodManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,57 +9,27 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.IBinder
 import android.os.LocaleList
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.border
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import androidx.lifecycle.*
-import androidx.savedstate.SavedStateRegistry
-import androidx.savedstate.SavedStateRegistryController
-import androidx.savedstate.SavedStateRegistryOwner
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import androidx.lifecycle.LifecycleService
+import dev.tslib.ConnectionState
+import dev.tslib.Identity
 import dev.tsdroid.MainActivity
 import dev.tsdroid.han.R
 import dev.tsdroid.TsDroidApp
 import dev.tsdroid.bridge.AudioBridge
-import dev.tsdroid.bridge.AvatarCache
 import dev.tsdroid.bridge.TsClient
 import dev.tsdroid.data.BookmarkStore
 import dev.tsdroid.data.SettingsStore
-import dev.tslib.ConnectionState
-import dev.tslib.Identity
-import dev.tslib.Channel
-import dev.tslib.User
-import dev.tsdroid.ui.component.AnimeWallpaperState
-import dev.tsdroid.ui.icon.AppIcons
-import dev.tsdroid.ui.theme.TsDroidTheme
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -91,7 +44,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -105,13 +57,7 @@ data class ReconnectStatus(
     val nextRetrySeconds: Int = 0,
 )
 
-class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateRegistryOwner {
-
-    private val serviceViewModelStore = ViewModelStore()
-    private val savedStateRegistryController = SavedStateRegistryController.create(this)
-
-    override val viewModelStore: ViewModelStore get() = serviceViewModelStore
-    override val savedStateRegistry: SavedStateRegistry get() = savedStateRegistryController.savedStateRegistry
+class TsConnectionService : LifecycleService() {
 
     companion object {
         private const val TAG = "TsConnService"
@@ -123,10 +69,6 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
         /** One "someone is whispering to you" toast per burst, at most this often. */
         private const val WHISPER_NOTIFY_DEBOUNCE_MS = 15_000L
 
-        /** Don't repeat the "add whisper targets first" hint on every press. */
-        private const val WHISPER_HINT_DEBOUNCE_MS = 5_000L
-
-        private const val AVATAR_REFRESH_INTERVAL_MS = 30000L // 30 seconds
         private const val MIC_WATCHDOG_INTERVAL_MS = 30000L // 30 seconds
         private const val RECONNECT_FIRST_DELAY_MS = 3000L
         private const val RECONNECT_MAX_DELAY_MS = 60000L
@@ -134,23 +76,6 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
 
         /** One network handover fires several callbacks; collapse them into one reconnect. */
         private const val NETWORK_SWITCH_DEBOUNCE_MS = 4000L
-
-        /**
-         * Longest push-to-talk hold the service will honour.
-         *
-         * A release event that never arrives (a gesture the system cancelled without telling us,
-         * a window torn down mid-hold) would otherwise leave the microphone open for good.
-         */
-        private const val MAX_TALK_HOLD_MS = 120_000L
-
-        /** Gap kept between the docked floating window and the screen edge. */
-        private const val EDGE_MARGIN_DP = 8f
-
-        /** Must match the overlay's reveal animation; the anchor lives for this long after a toggle. */
-        private const val REVEAL_ANIMATION_MS = 200L
-
-        /** Poke notifications get unique ids above the fixed connection one. */
-        private const val POKE_NOTIFICATION_BASE_ID = 1000
 
         /** Reconnect at most once per burst of network-change callbacks. */
         private const val NETWORK_RECONNECT_DEBOUNCE_MS = 5_000L
@@ -162,11 +87,11 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
     /**
      * Service-scope failures are logged, not fatal.
      *
-     * This scope drives a live voice connection and a floating window over other apps. An unhandled
-     * exception in a `launch` goes to the thread's crash handler and takes the whole process down —
-     * which is how two floating-window bugs ended a call instead of just mis-drawing a bubble. The
-     * connection paths handle their own errors; anything that still escapes is a UI-level mistake and
-     * must not be allowed to kill the session.
+     * This scope drives a live voice connection. An unhandled exception in a `launch` goes to the
+     * thread's crash handler and takes the whole process down — which is how bugs in the old
+     * floating window ended a call instead of just mis-drawing a bubble. The connection paths
+     * handle their own errors; anything that still escapes is a UI-level mistake and must not be
+     * allowed to kill the session.
      */
     private val serviceScope = CoroutineScope(
         SupervisorJob() +
@@ -180,69 +105,31 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
     lateinit var audioBridge: AudioBridge
         private set
 
-    private lateinit var windowManager: WindowManager
-    private var overlayView: ComposeView? = null
-    private var overlayLayoutParams: WindowManager.LayoutParams? = null
+    // ── Notification status state ─────────────────────────────────────────────
+    /** Name of the channel the local user currently sits in (null when unknown). */
+    private var currentChannelName: String? = null
+    /** Speaker currently talking, after the [SPEAKER_DELAY_MS] debounce. */
+    private var activeSpeakerId: Int? = null
+    private var activeSpeakerIsWhisper: Boolean = false
+    private var pendingSpeakerId: Int? = null
+    private var speakerUpdateJob: Job? = null
 
-    private var overlayConnected by mutableStateOf(false)
-    private var overlayChannelName by mutableStateOf<String?>(null)
-    private var overlayActiveSpeakerId by mutableStateOf<Int?>(null)
-    private var overlayActiveSpeakerAvatar by mutableStateOf<ImageBitmap?>(null)
-    /** True while the current remote burst is a whisper rather than channel talk. */
-    private var overlayActiveSpeakerIsWhisper by mutableStateOf(false)
+    // Debounced local voice activity, so a short burst does not rewrite the
+    // notification twice within a blink.
+    private var pendingLocalSpeaking: Boolean? = null
+    private var localSpeakingJob: Job? = null
+    private var delayedLocalSpeaking: Boolean = false
 
     // Debounce for "someone is whispering to you" toasts: one per burst, so a
-    // whisper conversation does not spam the screen (the ring carries the state).
+    // whisper conversation does not spam the screen.
     private var lastWhisperNotifyAt = 0L
-    
-    // Debounce for the "whisper list is empty" hint on the overlay button.
-    private var lastWhisperHintAt = 0L
 
-    // Delay mechanism for overlay speaker state changes
-    private var pendingSpeakerId: Int? = null
-    private var speakerUpdateJob: kotlinx.coroutines.Job? = null
-    
-    // Delay mechanism for local user speaking state changes
-    private var pendingLocalSpeaking: Boolean? = null
-    private var localSpeakingJob: kotlinx.coroutines.Job? = null
-    private var delayedLocalSpeaking by mutableStateOf(false)
-    
-    private lateinit var avatarCache: AvatarCache
-
-    // ── Floating window state ────────────────────────────────────────────────
-    /** Whether the Activity is on screen. The window is for the times it is not. */
-    private var appInForeground = true
-    /** The user's "启用悬浮窗" setting, mirrored here so the service can act on changes. */
-    private var overlayEnabled = false
-    /** Messages that arrived while the app was away, shown as a badge on the bubble. */
-    private var overlayUnread by mutableStateOf(0)
-    private var isOverlayExpanded by mutableStateOf(false)
-    private var overlayList by mutableStateOf(OverlayView.Members)
     /**
-     * True while the bubble is held: the microphone is open *because of* that hold.
-     *
-     * The bubble reads it to show the user that they are live (and the service uses it to know
-     * whether it may close a microphone it opened — never one the user opened themselves).
+     * The notification (and, previously, the floating window) must follow the app's chosen
+     * language, not the system locale. Rebuilt whenever the language setting changes.
      */
-    private var overlayTalking by mutableStateOf(false)
-    /** When the current hold started, so a hold whose release went missing cannot stay open. */
-    private var overlayTalkStartedAt = 0L
-    private var overlayWidth = 0
-    private var overlayHeight = 0
-    /** Where the window sat before expanding/collapsing, so the docked edge can stay put. */
-    private var overlayToggleAnchorX = 0
-    private var overlayToggleAnchorWidth = 0
-    private var overlayToggleDockedRight = false
+    @Volatile private var localizedContext: Context? = null
 
-    /** Sub-pixel drag left over from the last frame; a window moves in whole pixels only. */
-    private var overlayDragRemainderX = 0f
-    private var overlayDragRemainderY = 0f
-
-    /** Set by an expand/collapse, applied once the new size has been laid out. */
-    private var overlayAnchorPending = false
-    private var lastSavedX = 100
-    private var lastSavedY = 300
-    
     private var isIntentionalDisconnect = false
     private var latestStartId = 0
     @Volatile private var isStopping = false
@@ -289,14 +176,8 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
         // on the channel, and creating it on every app start was a binder round trip on the way to the
         // first frame — for users who never connect at all, too.
         createNotificationChannel()
-        savedStateRegistryController.performRestore(null)
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        avatarCache = AvatarCache(applicationContext.cacheDir)
         audioBridge = AudioBridge(applicationContext, tsClient)
         audioBridge.initialize()
-
-        // Load saved floating window position
-        loadSavedPosition()
 
         // Reconnect the moment the platform hands us a different network. Failure to
         // register is not fatal: the keepalive timeout still recovers the session.
@@ -309,10 +190,10 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
             Log.w(TAG, "Network callback registration failed; falling back to timeout reconnect", e)
         }
 
-        // Listen for talk status and play per-user mixing. Voice frames no longer
-        // arrive here: AudioBridge registers a native AudioSink, and the native
-        // side hands each received frame straight to it — that callback is also
-        // the only place a whisper frame is distinguishable from channel talk.
+        // Listen for talk status. Voice frames no longer arrive here: AudioBridge registers a
+        // native AudioSink, and the native side hands each received frame straight to it — that
+        // callback is also the only place a whisper frame is distinguishable from channel talk.
+        // The active speaker is surfaced in the notification.
         tsClient.events.onEach { event ->
             when (event.type) {
                 "talk_status_start" -> {
@@ -322,49 +203,30 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
                         // Cancel any pending speaker stop
                         speakerUpdateJob?.cancel()
                         pendingSpeakerId = speakerId
-                        overlayActiveSpeakerIsWhisper = isWhisper
                         if (isWhisper) maybeNotifyWhisperTalk(speakerId)
-                        
-                        // Delay speaker update to avoid flickering
+
+                        // Delay speaker update to avoid notification churn on stutters
                         speakerUpdateJob = serviceScope.launch {
                             delay(SPEAKER_DELAY_MS)
-                            // Only update if still the pending speaker
                             if (pendingSpeakerId == speakerId) {
-                                overlayActiveSpeakerId = speakerId
-                                val speakerUser = tsClient.users.value.find { it.id == speakerId }
-                                val uid = speakerUser?.uid
-                                if (!uid.isNullOrEmpty()) {
-                                    serviceScope.launch(Dispatchers.IO) {
-                                        // Force refresh speaker avatar
-                                        avatarCache.clearMemoryCache(uid)
-                                        avatarCache.loadAvatar(uid, tsClient)
-                                        val avatar = avatarCache.getAvatar(uid)
-                                        withContext(Dispatchers.Main) {
-                                            if (overlayActiveSpeakerId == speakerId) {
-                                                overlayActiveSpeakerAvatar = avatar
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    overlayActiveSpeakerAvatar = null
-                                }
+                                activeSpeakerId = speakerId
+                                activeSpeakerIsWhisper = isWhisper
+                                updateNotification()
                             }
                         }
                     }
                 }
                 "talk_status_stop" -> {
                     val speakerId = (event.data["user_id"] as? Number)?.toInt()
-                    if (speakerId != null && speakerId == overlayActiveSpeakerId) {
-                        // Use delayed mechanism for speaker state changes
+                    if (speakerId != null && speakerId == activeSpeakerId) {
                         pendingSpeakerId = null
                         speakerUpdateJob?.cancel()
                         speakerUpdateJob = serviceScope.launch {
                             delay(SPEAKER_DELAY_MS)
-                            // Only update if still no pending speaker
-                            if (pendingSpeakerId == null) {
-                                overlayActiveSpeakerId = null
-                                overlayActiveSpeakerIsWhisper = false
-                                overlayActiveSpeakerAvatar = null
+                            if (pendingSpeakerId == null && activeSpeakerId == speakerId) {
+                                activeSpeakerId = null
+                                activeSpeakerIsWhisper = false
+                                updateNotification()
                             }
                         }
                     }
@@ -372,117 +234,49 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
             }
         }.launchIn(serviceScope)
 
-        tsClient.state.onEach { state ->
-            overlayConnected = state == dev.tslib.ConnectionState.CONNECTED
-            if (state == dev.tslib.ConnectionState.CONNECTED) {
-            }
-            updateOverlayChannelName()
+        tsClient.state.onEach { _ ->
             updateNotification()
-            // A session that drops while the window is up has to take it away, and one that comes back
-            // (after an automatic reconnect) has to bring it back.
-            updateOverlayVisibility()
         }.launchIn(serviceScope)
 
-        tsClient.users.onEach {
-            updateOverlayChannelName()
+        // Member and channel updates change the channel name and the speaker's
+        // nickname, both of which the notification shows.
+        tsClient.users.onEach { _ ->
+            updateNotification()
         }.launchIn(serviceScope)
 
-        tsClient.channels.onEach {
-            updateOverlayChannelName()
+        tsClient.channels.onEach { _ ->
+            updateNotification()
         }.launchIn(serviceScope)
 
-        // Messages that arrive while the app is away become a badge on the bubble; the count is
-        // cleared the moment the app comes back to the front.
-        tsClient.events.onEach { event ->
-            if (event.type != "text_message") return@onEach
-            val senderId = (event.data["sender_id"] as? Number)?.toInt()
-            if (senderId != null && senderId == tsClient.clientId) return@onEach
-            overlayUnread += 1
-        }.launchIn(serviceScope)
-
-        // The setting can change while a session runs, and it changes what the window does.
-        SettingsStore(this).enableFloatingWindow.onEach { enabled ->
-            overlayEnabled = enabled
-            updateOverlayVisibility()
-        }.launchIn(serviceScope)
-        
-        // Listen to local voice activity and apply delay mechanism
-        audioBridge.isLocalVoiceActive.onEach { isSpeaking ->
-            // Cancel any pending local speaking state change
-            localSpeakingJob?.cancel()
-            pendingLocalSpeaking = isSpeaking
-            
-            // Delay local speaking state update to avoid flickering
-            localSpeakingJob = serviceScope.launch {
-                delay(SPEAKER_DELAY_MS)
-                // Only update if still the pending state
-                if (pendingLocalSpeaking == isSpeaking) {
-                    delayedLocalSpeaking = isSpeaking
-                    
-                    // Force refresh local user avatar when speaking starts
-                    if (isSpeaking) {
-                        val myId = tsClient.clientId
-                        val localUser = tsClient.users.value.find { it.id == myId }
-                        val localUid = localUser?.uid
-                        if (!localUid.isNullOrEmpty()) {
-                            serviceScope.launch(Dispatchers.IO) {
-                                // Force refresh local avatar
-                                avatarCache.clearMemoryCache(localUid)
-                                avatarCache.loadAvatar(localUid, tsClient)
-                                val avatar = avatarCache.getAvatar(localUid)
-                                withContext(Dispatchers.Main) {
-                                    if (overlayActiveSpeakerId == myId) {
-                                        overlayActiveSpeakerAvatar = avatar
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }.launchIn(serviceScope)
-        
-        // Periodic avatar refresh — force re-download ALL user avatars to keep them fresh
+        // The notification follows the app's language (see localizedContext).
         serviceScope.launch {
-            while (true) {
-                delay(AVATAR_REFRESH_INTERVAL_MS)
-                val myId = tsClient.clientId
-                if (myId == null) continue
-                
-                val currentUsers = tsClient.users.value
-                val currentChannelId = currentUsers.find { it.id == myId }?.channelId
-                val channelUsers = currentUsers.filter { it.channelId == currentChannelId }
-                
-                // Collect all UIDs in the current channel
-                val uids = channelUsers.mapNotNull { it.uid }.filter { it.isNotEmpty() }.toList()
-                if (uids.isEmpty()) continue
-                
-                serviceScope.launch(Dispatchers.IO) {
-                    // Clear memory cache for all channel users to force re-download
-                    avatarCache.clearMemoryCache(*uids.toTypedArray())
-                    
-                    // Re-download all avatars
-                    for (uid in uids) {
-                        avatarCache.loadAvatar(uid, tsClient)
-                    }
-                    
-                    // Update the current speaker avatar if someone is speaking
-                    val currentSpeakerId = overlayActiveSpeakerId
-                    if (currentSpeakerId != null) {
-                        val speakerUser = currentUsers.find { it.id == currentSpeakerId }
-                        val speakerUid = speakerUser?.uid
-                        if (!speakerUid.isNullOrEmpty()) {
-                            val updatedAvatar = avatarCache.getAvatar(speakerUid)
-                            withContext(Dispatchers.Main) {
-                                if (overlayActiveSpeakerId == currentSpeakerId) {
-                                    overlayActiveSpeakerAvatar = updatedAvatar
-                                }
-                            }
-                        }
-                    }
-                }
+            SettingsStore(this@TsConnectionService).language.collect { tag ->
+                localizedContext = createLocalizedContext(tag)
+                updateNotification()
             }
         }
+
+        // Local voice activity ("you are talking") is debounced like the remote speaker.
+        audioBridge.isLocalVoiceActive.onEach { isSpeaking ->
+            localSpeakingJob?.cancel()
+            pendingLocalSpeaking = isSpeaking
+            localSpeakingJob = serviceScope.launch {
+                delay(SPEAKER_DELAY_MS)
+                if (pendingLocalSpeaking == isSpeaking) {
+                    delayedLocalSpeaking = isSpeaking
+                    updateNotification()
+                }
+            }
+        }.launchIn(serviceScope)
+
+        // Mute switches change the status line.
+        audioBridge.isMuted.onEach { _ ->
+            updateNotification()
+        }.launchIn(serviceScope)
+
+        audioBridge.isOutputMuted.onEach { _ ->
+            updateNotification()
+        }.launchIn(serviceScope)
 
         startMicWatchdog()
         startConnectionWatchdog()
@@ -563,7 +357,7 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
     /**
      * Tell the user that someone opened a whisper at them. Debounced to one
      * toast per burst — an ongoing whisper conversation would otherwise cover
-     * the screen; the amber ring carries the continuous state.
+     * the screen; the notification carries the continuous state.
      */
     private fun maybeNotifyWhisperTalk(speakerId: Int) {
         val now = System.currentTimeMillis()
@@ -664,12 +458,6 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
             while (true) {
                 delay(MIC_WATCHDOG_INTERVAL_MS)
                 if (isStopping || !tsClient.isConnected) continue
-                if (overlayTalking &&
-                    SystemClock.elapsedRealtime() - overlayTalkStartedAt > MAX_TALK_HOLD_MS
-                ) {
-                    Log.w(TAG, "Push-to-talk hold outlived its release; closing the microphone")
-                    stopOverlayTalk()
-                }
                 if (!audioBridge.isCapturing.value) {
                     Log.w(TAG, "Capture is not running while connected; restarting it")
                     audioBridge.startCapture(noiseSuppressionSetting())
@@ -677,50 +465,6 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
             }
         }
     }
-
-    // ── Push to talk from the bubble ─────────────────────────────────────────
-
-    /**
-     * Opens the microphone for a hold on the bubble.
-     *
-     * Deliberately small and synchronous: the bubble's ring switches to "live" on this call, so
-     * what the user sees is the microphone's actual state and not a hope about it.
-     */
-    private fun startOverlayTalk() {
-        overlayTalkStartedAt = SystemClock.elapsedRealtime()
-        overlayTalking = true
-        audioBridge.setMuted(false)
-    }
-
-    /**
-     * Closes it again. Idempotent, and it only ever touches a microphone this hold opened — a
-     * release that arrives twice, or after the window has already been torn down, must not mute
-     * a user who is transmitting in voice-activity mode.
-     */
-    private fun stopOverlayTalk() {
-        if (!overlayTalking) return
-        overlayTalking = false
-        audioBridge.setMuted(true)
-    }
-
-    /** 密聊 (hold-to-whisper) from the floating panel. */
-    private fun startOverlayWhisperTalk() {
-        if (!WhisperManager.canHold) {
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastWhisperHintAt > WHISPER_HINT_DEBOUNCE_MS) {
-                lastWhisperHintAt = now
-                Toast.makeText(
-                    applicationContext,
-                    getString(R.string.whisper_need_targets),
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-            return
-        }
-        serviceScope.launch { WhisperManager.beginHoldWithMic() }
-    }
-
-    private fun stopOverlayWhisperTalk() = WhisperManager.endHoldWithMic()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -744,7 +488,7 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
         if (instance == null) {
             instance = this
         }
-        
+
         when (intent?.action) {
             ACTION_DISCONNECT -> {
                 disconnect()
@@ -791,7 +535,17 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
         manager.notify(NOTIFICATION_ID, buildNotification())
     }
 
+    private fun createLocalizedContext(languageTag: String): Context {
+        val locale = Locale.forLanguageTag(languageTag)
+        val configuration = Configuration(resources.configuration)
+        configuration.setLocale(locale)
+        configuration.setLocales(LocaleList(locale))
+        return createConfigurationContext(configuration)
+    }
+
     private fun buildNotification(): Notification {
+        val ctx = localizedContext ?: this
+
         val contentIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -810,26 +564,71 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val serverName = tsClient.serverInfo.value?.name ?: getString(R.string.connecting)
+        val serverName = tsClient.serverInfo.value?.name
         val reconnect = _reconnect.value
-        val statusText = when {
+        val micMuted = audioBridge.isMuted.value
+        val micStatus = audioBridge.micStatus.value
+
+        // Title: which server; while reconnecting the server name may still be known.
+        val title = serverName ?: ctx.getString(R.string.app_name)
+
+        // Text: what is happening right now.
+        val text = when {
             reconnect.active ->
-                getString(R.string.reconnect_notification, maxOf(reconnect.attempt, 1))
-            audioBridge.micStatus.value == AudioBridge.MicStatus.UNAVAILABLE ->
-                getString(R.string.mic_unavailable_short)
-            else -> serverName
+                ctx.getString(R.string.reconnect_notification, maxOf(reconnect.attempt, 1))
+            micStatus == AudioBridge.MicStatus.UNAVAILABLE ->
+                ctx.getString(R.string.mic_unavailable_short)
+            else -> buildStatusText(ctx)
         }
-        val muteLabel = getString(if (audioBridge.isMuted.value) R.string.notif_unmute else R.string.notif_mute)
+        val muteLabel = ctx.getString(if (micMuted) R.string.notif_unmute else R.string.notif_mute)
 
         return NotificationCompat.Builder(this, TsDroidApp.CHANNEL_ID_CONNECTION)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(statusText)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(contentIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .addAction(0, muteLabel, muteIntent)
-            .addAction(0, getString(R.string.disconnect), disconnectIntent)
+            .addAction(0, ctx.getString(R.string.disconnect), disconnectIntent)
             .build()
+    }
+
+    /** One status line: channel · who is talking · microphone/speaker state. */
+    private fun buildStatusText(ctx: Context): String {
+        val parts = mutableListOf<String>()
+
+        currentChannelName?.let { parts.add(ctx.getString(R.string.notif_status_channel, it)) }
+
+        val myId = tsClient.clientId
+        val speakerId = activeSpeakerId
+        when {
+            speakerId != null && speakerId == myId ->
+                parts.add(ctx.getString(R.string.notif_status_you_speaking))
+            speakerId != null -> {
+                val nickname = tsClient.users.value.find { it.id == speakerId }?.nickname
+                if (nickname != null) {
+                    parts.add(
+                        ctx.getString(
+                            if (activeSpeakerIsWhisper) R.string.notif_status_speaking_whisper
+                            else R.string.notif_status_speaking,
+                            nickname,
+                        ),
+                    )
+                }
+            }
+            delayedLocalSpeaking -> parts.add(ctx.getString(R.string.notif_status_you_speaking))
+        }
+
+        parts.add(
+            when {
+                audioBridge.isMuted.value -> ctx.getString(R.string.notif_status_mic_muted)
+                audioBridge.isOutputMuted.value -> ctx.getString(R.string.notif_status_output_muted)
+                else -> ctx.getString(R.string.notif_status_mic_on)
+            }
+        )
+        return parts.joinToString(" · ")
     }
 
     /**
@@ -971,7 +770,6 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
             instance = null
         }
         unregisterNetworkCallback()
-        hideFloatingWindow()
         audioBridge.stopCapture()
         releaseWakeLock()
         WhisperManager.detach()
@@ -987,11 +785,11 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
 
     override fun onDestroy() {
         unregisterNetworkCallback()
+        serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun cleanupFailedConnection() {
-        hideFloatingWindow()
         audioBridge.stopCapture()
         releaseWakeLock()
         WhisperManager.detach()
@@ -1022,491 +820,5 @@ class TsConnectionService : LifecycleService(), ViewModelStoreOwner, SavedStateR
         Log.d(TAG, "Task removed; disconnecting foreground TS session")
         disconnectAndStop()
         super.onTaskRemoved(rootIntent)
-    }
-
-    private fun hasOverlayPermission(): Boolean {
-        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
-    }
-
-    // ── Floating window ──────────────────────────────────────────────────────────────
-
-    /**
-     * The Activity reports whether it is on screen. The floating window is for the times it is *not*,
-     * so this — together with the setting, the overlay permission and a live connection — is the only
-     * thing that decides whether it shows. Nothing else shows or hides it any more.
-     */
-    fun setAppInForeground(foreground: Boolean) {
-        if (appInForeground == foreground) return
-        appInForeground = foreground
-        // The badge counts what arrived while the user was away.
-        if (foreground) overlayUnread = 0
-        updateOverlayVisibility()
-    }
-
-    private fun updateOverlayVisibility() {
-        val wanted = !appInForeground &&
-            overlayEnabled &&
-            hasOverlayPermission() &&
-            !isStopping &&
-            tsClient.isConnected
-        if (wanted) showFloatingWindow() else hideFloatingWindow()
-    }
-
-    fun showFloatingWindow() {
-        if (overlayView != null) return
-        if (!hasOverlayPermission()) {
-            Log.w(TAG, "Cannot show floating window because overlay permission is missing")
-            return
-        }
-
-        val params = WindowManager.LayoutParams().apply {
-            width = WindowManager.LayoutParams.WRAP_CONTENT
-            height = WindowManager.LayoutParams.WRAP_CONTENT
-            type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                WindowManager.LayoutParams.TYPE_PHONE
-            }
-            format = PixelFormat.TRANSLUCENT
-            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-            gravity = Gravity.TOP or Gravity.START
-            x = lastSavedX
-            y = lastSavedY
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                // The window positions itself by hand: system-bar insets must not push it around.
-                fitInsetsTypes = 0
-            }
-        }
-
-        val strings = overlayStringsContext()
-        val composeView = ComposeView(this).apply {
-            setViewTreeLifecycleOwner(this@TsConnectionService)
-            setViewTreeViewModelStoreOwner(this@TsConnectionService)
-            setViewTreeSavedStateRegistryOwner(this@TsConnectionService)
-            // Needed for the inline password field: a view that cannot take
-            // focus never hands it to the text field, and without focus the IME
-            // has nothing to attach to.
-            isFocusable = true
-            isFocusableInTouchMode = true
-
-            setContent {
-                val channels by tsClient.channels.collectAsStateWithLifecycle()
-                val users by tsClient.users.collectAsStateWithLifecycle()
-                val serverInfo by tsClient.serverInfo.collectAsStateWithLifecycle()
-                val isMicMuted by audioBridge.isMuted.collectAsStateWithLifecycle()
-                val isOutputMuted by audioBridge.isOutputMuted.collectAsStateWithLifecycle()
-                val reconnect by _reconnect.collectAsStateWithLifecycle()
-                val micStatus by audioBridge.micStatus.collectAsStateWithLifecycle()
-                // Not read here on purpose: the level meter reads it in its draw lambda, so a
-                // moving needle does not recompose the member list behind it.
-                val inputLevel = audioBridge.inputLevel.collectAsStateWithLifecycle()
-
-                // The app's own theme, so the window does not look like a different product.
-                TsDroidTheme(seedColor = AnimeWallpaperState.dominantColor.value) {
-                    CompositionLocalProvider(LocalContext provides strings) {
-                        FloatingOverlay(
-                            state = overlayState(
-                                channels = channels,
-                                users = users,
-                                serverName = serverInfo?.name,
-                                micMuted = isMicMuted,
-                                outputMuted = isOutputMuted,
-                                reconnecting = reconnect.active,
-                                reconnectAttempt = reconnect.attempt,
-                                micUnavailable = micStatus == AudioBridge.MicStatus.UNAVAILABLE,
-                                talking = overlayTalking,
-                                micReady = micStatus == AudioBridge.MicStatus.RUNNING,
-                            ),
-                            inputLevel = inputLevel,
-                            expanded = isOverlayExpanded,
-                            view = overlayList,
-                            onViewChange = { overlayList = it },
-                            onToggleExpand = { toggleOverlayExpanded() },
-                            onDrag = { dx, dy -> moveOverlayBy(dx, dy) },
-                            onDragEnd = { snapOverlayToEdge() },
-                            onSizeChange = { width, height -> onOverlaySizeChanged(width, height) },
-                            onToggleMic = { audioBridge.toggleMute() },
-                            onToggleOutput = { audioBridge.toggleOutputMute() },
-                            // Holding the bubble talks: the app's own push-to-talk behaviour, which the
-                            // bubble only offers while the microphone starts out closed. Going through
-                            // the service keeps the microphone's state and the bubble's "live" ring in
-                            // step, and lets a window that disappears mid-hold close the microphone.
-                            onTalkStart = { startOverlayTalk() },
-                            onTalkStop = { stopOverlayTalk() },
-                            // Hold-to-whisper: routing first, microphone second, so
-                            // the opening frames of the sentence cannot reach the
-                            // channel (see WhisperManager.beginHoldWithMic).
-                            onWhisperTalkStart = { startOverlayWhisperTalk() },
-                            onWhisperTalkStop = { stopOverlayWhisperTalk() },
-                            onOpenApp = { openAppFromOverlay() },
-                            onMoveToChannel = { channelId, password ->
-                                serviceScope.launch {
-                                    runCatching { tsClient.moveToChannel(channelId, password) }
-                                }
-                            },
-                            onKeyboardRequest = { visible -> setOverlayKeyboardVisible(visible) },
-                            onDisconnect = { disconnect() },
-                        )
-                    }
-                }
-            }
-        }
-
-        overlayView = composeView
-        overlayLayoutParams = params
-        try {
-            windowManager.addView(composeView, params)
-        } catch (e: Throwable) {
-            Log.w(TAG, "Failed to add the floating window", e)
-            overlayView = null
-            overlayLayoutParams = null
-        }
-    }
-
-    /**
-     * Let a text field inside the floating window receive the keyboard.
-     *
-     * The window runs with [WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE] so it
-     * never steals focus from the app underneath — and a non-focusable window
-     * cannot get an IME, which is why tapping the inline channel-password field
-     * produced no keyboard at all. While a field is open the flag is cleared
-     * (the window has to be focusable for `InputMethodManager` to attach), and
-     * it is put back the moment the field closes.
-     */
-    private fun setOverlayKeyboardVisible(visible: Boolean) {
-        val view = overlayView ?: return
-        val params = overlayLayoutParams ?: return
-        val notFocusable = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        val altFocusableIm = WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-        val newFlags = if (visible) {
-            (params.flags and notFocusable.inv()) and altFocusableIm.inv()
-        } else {
-            params.flags or notFocusable
-        }
-
-        if (newFlags != params.flags) {
-            params.flags = newFlags
-            params.softInputMode = if (visible) {
-                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
-                    WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
-            } else {
-                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
-            }
-            try {
-                windowManager.updateViewLayout(view, params)
-            } catch (e: Throwable) {
-                Log.w(TAG, "Overlay focus change failed", e)
-            }
-        }
-
-        if (visible) {
-            view.requestFocus()
-            // The flag change has to reach the window manager before the IME can
-            // attach, so ask for the keyboard on the next few frames, not now.
-            view.postDelayed({
-                val imm = getSystemService(InputMethodManager::class.java)
-                imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
-            }, 120)
-        } else {
-            view.clearFocus()
-            val imm = getSystemService(InputMethodManager::class.java)
-            imm?.hideSoftInputFromWindow(view.windowToken, 0)
-        }
-    }
-
-    /** One snapshot of everything the window draws. */
-    private fun overlayState(
-        channels: List<Channel>,
-        users: List<User>,
-        serverName: String?,
-        micMuted: Boolean,
-        outputMuted: Boolean,
-        reconnecting: Boolean,
-        reconnectAttempt: Int,
-        micUnavailable: Boolean,
-        talking: Boolean,
-        micReady: Boolean,
-    ): FloatingOverlayState {
-        val myId = tsClient.clientId
-        val myUser = users.find { it.id == myId }
-        val myChannelId = myUser?.channelId ?: 0L
-        val speakerId = overlayActiveSpeakerId
-        val localSpeaking = delayedLocalSpeaking || speakerId == myId
-
-        return FloatingOverlayState(
-            connected = overlayConnected,
-            serverName = serverName,
-            channelName = overlayChannelName,
-            members = users
-                .filter { it.channelId == myChannelId && it.clientType.toInt() == 0 }
-                .map { user ->
-                    FloatingOverlayMember(
-                        id = user.id,
-                        nickname = user.nickname,
-                        avatar = user.uid?.takeIf { it.isNotEmpty() }?.let { avatarCache.getAvatar(it) },
-                        speaking = if (user.id == myId) localSpeaking else user.id == speakerId,
-                        micMuted = user.isInputMuted,
-                        outputMuted = user.isOutputMuted,
-                    )
-                },
-            channels = channels.map { FloatingOverlayChannel(it.id, it.name, it.hasPassword) },
-            currentChannelId = myChannelId,
-            localAvatar = myUser?.uid?.takeIf { it.isNotEmpty() }?.let { avatarCache.getAvatar(it) },
-            speakingAvatar = overlayActiveSpeakerAvatar,
-            speakingIsLocal = speakerId != null && speakerId == myId,
-            localSpeaking = localSpeaking,
-            remoteSpeaking = speakerId != null && speakerId != myId,
-            remoteSpeakingIsWhisper = overlayActiveSpeakerIsWhisper &&
-                speakerId != null && speakerId != myId,
-            localWhisperActive = WhisperManager.isRouted,
-            talking = talking,
-            micReady = micReady,
-            micMuted = micMuted,
-            outputMuted = outputMuted,
-            reconnecting = reconnecting,
-            reconnectAttempt = reconnectAttempt,
-            micUnavailable = micUnavailable,
-            unread = overlayUnread,
-        )
-    }
-
-    private fun updateOverlayChannelName() {
-        val myId = tsClient.clientId ?: return
-        val currentChannelId = tsClient.users.value.find { it.id == myId }?.channelId
-        overlayChannelName = currentChannelId?.let { channelId ->
-            tsClient.channels.value.find { it.id == channelId }?.name
-        }
-    }
-
-    /**
-     * Moves the window by one drag delta, clamped to the screen.
-     *
-     * A window is positioned in whole pixels, and a deliberately slow drag moves the finger by less
-     * than one of them per event. Truncating each delta on its own (which is what this did) threw
-     * that movement away event after event, so the bubble simply refused to follow a careful drag;
-     * the leftover fraction is carried to the next delta instead.
-     */
-    private fun moveOverlayBy(dx: Float, dy: Float) {
-        val layout = overlayLayoutParams ?: return
-        val view = overlayView ?: return
-        val metrics = resources.displayMetrics
-        val maxX = (metrics.widthPixels - view.width).coerceAtLeast(0)
-        val maxY = (metrics.heightPixels - view.height).coerceAtLeast(0)
-        val pendingX = dx + overlayDragRemainderX
-        val pendingY = dy + overlayDragRemainderY
-        val stepX = pendingX.toInt()
-        val stepY = pendingY.toInt()
-        overlayDragRemainderX = pendingX - stepX
-        overlayDragRemainderY = pendingY - stepY
-        layout.x = (layout.x + stepX).coerceIn(0, maxX)
-        layout.y = (layout.y + stepY).coerceIn(0, maxY)
-        lastSavedX = layout.x
-        lastSavedY = layout.y
-        try {
-            windowManager.updateViewLayout(view, layout)
-        } catch (_: Exception) {
-        }
-    }
-
-    /**
-     * Docks the window to the nearer side edge once a drag ends — what every floating bubble does, and
-     * what keeps it out of the way of whatever is underneath.
-     *
-     * Snapping is instant on purpose: moving a window frame by frame from an animation was one more
-     * way to touch the WindowManager mid-frame, and it has to survive being dragged first.
-     */
-    private fun snapOverlayToEdge() {
-        val layout = overlayLayoutParams ?: return
-        val view = overlayView ?: return
-        val metrics = resources.displayMetrics
-        val margin = (EDGE_MARGIN_DP * metrics.density).toInt()
-        layout.x = if (layout.x + view.width / 2 < metrics.widthPixels / 2) {
-            margin
-        } else {
-            (metrics.widthPixels - view.width - margin).coerceAtLeast(margin)
-        }
-        layout.y = layout.y.coerceIn(0, (metrics.heightPixels - view.height).coerceAtLeast(0))
-        lastSavedX = layout.x
-        lastSavedY = layout.y
-        try {
-            windowManager.updateViewLayout(view, layout)
-        } catch (_: Exception) {
-        }
-        saveCachedPosition()
-    }
-
-    /**
-     * Expanding and collapsing changes the window's size, which only lands after the next layout —
-     * and, since the content animates its size, over the whole [REVEAL_ANIMATION_MS] that follows.
-     *
-     * The anchor captured here is therefore applied on *every* size change until the animation window
-     * closes, so the docked edge stays put while the window grows or shrinks. It is applied from
-     * [onOverlaySizeChanged], posted, never inline: a window must not be moved from inside a layout
-     * callback, and the service's coroutine scope has no frame clock — waiting for a frame with
-     * `withFrameNanos` throws and takes the process with it.
-     */
-    private fun toggleOverlayExpanded() {
-        val layout = overlayLayoutParams
-        val view = overlayView
-        if (layout != null && view != null) {
-            overlayToggleAnchorX = layout.x
-            overlayToggleAnchorWidth = view.width
-            overlayToggleDockedRight =
-                layout.x + view.width / 2 >= resources.displayMetrics.widthPixels / 2
-            overlayAnchorPending = true
-            // A little longer than the content animation, so the last frame is anchored too.
-            view.postDelayed({ overlayAnchorPending = false }, REVEAL_ANIMATION_MS + 150L)
-        }
-        isOverlayExpanded = !isOverlayExpanded
-    }
-
-    private fun applyOverlayToggleAnchor() {
-        val layout = overlayLayoutParams ?: return
-        val view = overlayView ?: return
-        val metrics = resources.displayMetrics
-        val width = view.width
-        val height = view.height
-        layout.x = if (overlayToggleDockedRight) {
-            overlayToggleAnchorX + overlayToggleAnchorWidth - width
-        } else {
-            overlayToggleAnchorX
-        }
-        layout.x = layout.x.coerceIn(0, (metrics.widthPixels - width).coerceAtLeast(0))
-        layout.y = layout.y.coerceIn(0, (metrics.heightPixels - height).coerceAtLeast(0))
-        lastSavedX = layout.x
-        lastSavedY = layout.y
-        try {
-            windowManager.updateViewLayout(view, layout)
-        } catch (_: Exception) {
-        }
-    }
-
-    /**
-     * Only records the size — and, while an expand/collapse is pending, applies its anchor *posted*.
-     *
-     * This is called from the layout pass: calling `updateViewLayout` from here is what killed the
-     * process as soon as the bubble was dragged (a drag and a size change land in the same frame).
-     * `View.post` is the safe way out of that callback.
-     */
-    private fun onOverlaySizeChanged(width: Int, height: Int) {
-        overlayWidth = width
-        overlayHeight = height
-        // While a reveal is animating, the window has to be re-anchored for every frame of it.
-        if (overlayAnchorPending) {
-            overlayView?.post { applyOverlayToggleAnchor() }
-        }
-    }
-
-    /** Brings the app to the front from the overlay: the bubble's long press, or the header's ⌂. */
-    private fun openAppFromOverlay() {
-        try {
-            startActivity(
-                Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                },
-            )
-        } catch (e: Throwable) {
-            Log.w(TAG, "Could not open the app from the overlay", e)
-        }
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        val view = overlayView ?: return
-        // Rotation must not leave the window half off screen, and the re-dock is posted for the same
-        // reason as the toggle anchor: this callback can arrive mid-layout, and the scope has no frame
-        // clock to wait on.
-        overlayWidth = 0
-        view.post {
-            snapOverlayToEdge()
-            clampOverlayIntoBounds()
-        }
-    }
-
-    private fun clampOverlayIntoBounds() {
-        val layout = overlayLayoutParams ?: return
-        val view = overlayView ?: return
-        val metrics = resources.displayMetrics
-        layout.x = layout.x.coerceIn(0, (metrics.widthPixels - view.width).coerceAtLeast(0))
-        layout.y = layout.y.coerceIn(0, (metrics.heightPixels - view.height).coerceAtLeast(0))
-        try {
-            windowManager.updateViewLayout(view, layout)
-        } catch (_: Exception) {
-        }
-    }
-
-    /**
-     * A context with the app's chosen language applied.
-     *
-     * The service's own resources follow the system locale, while the rest of the app runs in the
-     * language picked in settings (the Activity applies it in `attachBaseContext`) — without this the
-     * floating window would be the one surface left in the wrong language.
-     */
-    private fun overlayStringsContext(): Context {
-        val languageTag = runCatching {
-            runBlocking { SettingsStore(this@TsConnectionService).language.first() }
-        }.getOrDefault("zh")
-        val locale = Locale.forLanguageTag(languageTag)
-        val configuration = resources.configuration
-        configuration.setLocale(locale)
-        configuration.setLocales(LocaleList(locale))
-        return createConfigurationContext(configuration)
-    }
-
-    fun hideFloatingWindow() {
-        // The bubble's hold opens the microphone, and a window that goes away takes the finger's
-        // release event with it. Closing here as well means the microphone can never be left open
-        // by a hold nobody is holding any more.
-        stopOverlayTalk()
-        overlayView?.let { view ->
-            try {
-                // A window that disappears while its password field had the
-                // focus would otherwise leave the keyboard on screen.
-                getSystemService(InputMethodManager::class.java)
-                    ?.hideSoftInputFromWindow(view.windowToken, 0)
-                // Save the current position before removing the view.
-                overlayLayoutParams?.let { params ->
-                    lastSavedX = params.x
-                    lastSavedY = params.y
-                    saveCachedPosition()
-                }
-                windowManager.removeViewImmediate(view)
-            } catch (_: Exception) {
-            }
-        }
-        overlayView = null
-        overlayLayoutParams = null
-        overlayWidth = 0
-        overlayHeight = 0
-        // The next time it appears it should be the bubble again, not a panel the user left open.
-        isOverlayExpanded = false
-    }
-
-    /** Remembered per orientation: a docked spot in portrait makes no sense in landscape. */
-    private fun saveCachedPosition() {
-        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        getSharedPreferences("floating_window_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putInt(if (landscape) "position_x_land" else "position_x", lastSavedX)
-            .putInt(if (landscape) "position_y_land" else "position_y", lastSavedY)
-            .apply()
-    }
-
-    private fun loadSavedPosition() {
-        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val prefs = getSharedPreferences("floating_window_prefs", Context.MODE_PRIVATE)
-        lastSavedX = prefs.getInt(
-            if (landscape) "position_x_land" else "position_x",
-            if (landscape) 100 else 100,
-        )
-        lastSavedY = prefs.getInt(
-            if (landscape) "position_y_land" else "position_y",
-            if (landscape) 100 else 300,
-        )
     }
 }
