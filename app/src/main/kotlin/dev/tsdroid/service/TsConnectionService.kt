@@ -64,6 +64,7 @@ class TsConnectionService : LifecycleService() {
         private const val NOTIFICATION_ID = 1
         private const val ACTION_DISCONNECT = "com.flammedemon.ts6droid.DISCONNECT"
         private const val ACTION_TOGGLE_MUTE = "com.flammedemon.ts6droid.TOGGLE_MUTE"
+        private const val ACTION_TOGGLE_OUTPUT = "com.flammedemon.ts6droid.TOGGLE_OUTPUT"
         private const val SPEAKER_DELAY_MS = 500L
 
         /** One "someone is whispering to you" toast per burst, at most this often. */
@@ -497,6 +498,10 @@ class TsConnectionService : LifecycleService() {
                 audioBridge.toggleMute()
                 updateNotification()
             }
+            ACTION_TOGGLE_OUTPUT -> {
+                audioBridge.toggleOutputMute()
+                updateNotification()
+            }
         }
         return START_NOT_STICKY
     }
@@ -564,9 +569,16 @@ class TsConnectionService : LifecycleService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val outputIntent = PendingIntent.getService(
+            this, 3,
+            Intent(this, TsConnectionService::class.java).apply { action = ACTION_TOGGLE_OUTPUT },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val serverName = tsClient.serverInfo.value?.name
         val reconnect = _reconnect.value
         val micMuted = audioBridge.isMuted.value
+        val outputMuted = audioBridge.isOutputMuted.value
         val micStatus = audioBridge.micStatus.value
 
         // Title: which server; while reconnecting the server name may still be known.
@@ -580,7 +592,8 @@ class TsConnectionService : LifecycleService() {
                 ctx.getString(R.string.mic_unavailable_short)
             else -> buildStatusText(ctx)
         }
-        val muteLabel = ctx.getString(if (micMuted) R.string.notif_unmute else R.string.notif_mute)
+        val micLabel = ctx.getString(if (micMuted) R.string.unmute_mic else R.string.mute_mic)
+        val outputLabel = ctx.getString(if (outputMuted) R.string.notif_output_on else R.string.notif_output_off)
 
         return NotificationCompat.Builder(this, TsDroidApp.CHANNEL_ID_CONNECTION)
             .setContentTitle(title)
@@ -590,7 +603,8 @@ class TsConnectionService : LifecycleService() {
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(0, muteLabel, muteIntent)
+            .addAction(0, micLabel, muteIntent)
+            .addAction(0, outputLabel, outputIntent)
             .addAction(0, ctx.getString(R.string.disconnect), disconnectIntent)
             .build()
     }

@@ -187,8 +187,8 @@
     <string name="share_file_title">Partager %1$s</string>
 
     <!-- Notification -->
-    <string name="notif_unmute">Réactiver</string>
-    <string name="notif_mute">Mute</string>
+    <string name="notif_output_off">Couper le son</string>
+    <string name="notif_output_on">Réactiver le son</string>
     <string name="notif_status_channel">Canal : %1$s</string>
     <string name="notif_status_speaking">%1$s parle</string>
     <string name="notif_status_speaking_whisper">%1$s vous chuchote</string>
@@ -196,6 +196,8 @@
     <string name="notif_status_mic_on">Micro ouvert</string>
     <string name="notif_status_mic_muted">Micro coupé</string>
     <string name="notif_status_output_muted">Son coupé</string>
+    <string name="save_settings">Enregistrer les paramètres</string>
+    <string name="settings_saved">Paramètres enregistrés</string>
 
     <!-- ViewModel -->
     <string name="unknown_sender">Inconnu</string>

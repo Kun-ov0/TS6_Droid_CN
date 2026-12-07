@@ -535,7 +535,7 @@ fun ServerScreen(
                         IconButton(onClick = { viewModel.toggleOutputMute() }) {
                             Icon(
                                 if (isOutputMuted) AppIcons.SpeakerOff else AppIcons.SpeakerOn,
-                                contentDescription = stringResource(if (isOutputMuted) R.string.notif_unmute else R.string.notif_mute),
+                                contentDescription = stringResource(if (isOutputMuted) R.string.notif_output_on else R.string.notif_output_off),
                                 tint = if (isOutputMuted) MaterialTheme.colorScheme.error
                                 else MaterialTheme.colorScheme.primary,
                             )

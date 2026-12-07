@@ -83,6 +83,29 @@ fun SettingsPage(
     val micMode by settingsStore.micMode.collectAsStateWithLifecycle(initialValue = MicMode.PTT)
     val vadThreshold by settingsStore.vadThresholdDb.collectAsStateWithLifecycle(initialValue = VadGate.DEFAULT_THRESHOLD_DB)
 
+    // ── 暂存的待保存值 ──
+    // 页面上的开关 / 滑块只改这里的暂存值；点击「保存设置」才写入 DataStore。
+    // remember(key) 让已保存值在后台变化（例如保存成功后 flow 回流）时自动同步暂存值。
+    var pendingAnimeBackground by remember(animeBackground) { mutableStateOf(animeBackground) }
+    var pendingAudioGain by remember(audioGain) { mutableFloatStateOf(audioGain) }
+    var pendingMicGain by remember(micGain) { mutableFloatStateOf(micGain) }
+    var pendingNoiseSuppression by remember(noiseSuppression) { mutableStateOf(noiseSuppression) }
+    var pendingMicMode by remember(micMode) { mutableStateOf(micMode) }
+    var pendingVadThreshold by remember(vadThreshold) { mutableFloatStateOf(vadThreshold) }
+    var pendingAutoReconnect by remember(autoReconnect) { mutableStateOf(autoReconnect) }
+    var pendingShowLinkThumbnails by remember(showLinkThumbnails) { mutableStateOf(showLinkThumbnails) }
+    var pendingAutoLoadImages by remember(autoLoadImages) { mutableStateOf(autoLoadImages) }
+
+    val hasUnsavedChanges = pendingAnimeBackground != animeBackground ||
+        pendingAudioGain != audioGain ||
+        pendingMicGain != micGain ||
+        pendingNoiseSuppression != noiseSuppression ||
+        pendingMicMode != micMode ||
+        pendingVadThreshold != vadThreshold ||
+        pendingAutoReconnect != autoReconnect ||
+        pendingShowLinkThumbnails != showLinkThumbnails ||
+        pendingAutoLoadImages != autoLoadImages
+
     val languageOptions = listOf(
         "zh" to stringResource(R.string.language_simplified_chinese),
         "en" to stringResource(R.string.language_english),
@@ -201,11 +224,11 @@ fun SettingsPage(
                 // 动漫背景
                 SettingsSwitchRow(
                     label = stringResource(R.string.anime_background),
-                    checked = animeBackground,
-                    onCheckedChange = { scope.launch { settingsStore.setAnimeBackground(it) } },
+                    checked = pendingAnimeBackground,
+                    onCheckedChange = { pendingAnimeBackground = it },
                 )
 
-                if (animeBackground) {
+                if (pendingAnimeBackground) {
                     // 自定义背景
                     CustomBackgroundSection(context, rememberGlassBackdrop(animeBackground))
 
@@ -227,16 +250,14 @@ fun SettingsPage(
 
                 // 扬声器音量增益（0% = 静音）
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    var gainValue by remember(audioGain) { mutableFloatStateOf(audioGain) }
                     Text(
-                        text = "${stringResource(R.string.audio_gain)} : ${stringResource(R.string.gain_percent, (gainValue * 100).roundToInt())}",
+                        text = "${stringResource(R.string.audio_gain)} : ${stringResource(R.string.gain_percent, (pendingAudioGain * 100).roundToInt())}",
                         style = MaterialTheme.typography.bodyLarge,
                     )
                     Spacer(Modifier.height(4.dp))
                     Slider(
-                        value = gainValue,
-                        onValueChange = { gainValue = it },
-                        onValueChangeFinished = { scope.launch { settingsStore.setAudioGain(gainValue) } },
+                        value = pendingAudioGain,
+                        onValueChange = { pendingAudioGain = it },
                         valueRange = 0.0f..8.0f,
                         steps = 31,
                     )
@@ -244,16 +265,14 @@ fun SettingsPage(
 
                 // 麦克风增益（0% = 关麦；超过 100% 由软限幅防破音）
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    var micGainValue by remember(micGain) { mutableFloatStateOf(micGain) }
                     Text(
-                        text = "${stringResource(R.string.mic_gain)} : ${stringResource(R.string.gain_percent, (micGainValue * 100).roundToInt())}",
+                        text = "${stringResource(R.string.mic_gain)} : ${stringResource(R.string.gain_percent, (pendingMicGain * 100).roundToInt())}",
                         style = MaterialTheme.typography.bodyLarge,
                     )
                     Spacer(Modifier.height(4.dp))
                     Slider(
-                        value = micGainValue,
-                        onValueChange = { micGainValue = it },
-                        onValueChangeFinished = { scope.launch { settingsStore.setMicGain(micGainValue) } },
+                        value = pendingMicGain,
+                        onValueChange = { pendingMicGain = it },
                         valueRange = 0.0f..4.0f,
                         steps = 15,
                     )
@@ -262,8 +281,8 @@ fun SettingsPage(
                 // 麦克风降噪
                 SettingsSwitchRow(
                     label = stringResource(R.string.noise_suppression),
-                    checked = noiseSuppression,
-                    onCheckedChange = { scope.launch { settingsStore.setNoiseSuppression(it) } },
+                    checked = pendingNoiseSuppression,
+                    onCheckedChange = { pendingNoiseSuppression = it },
                 )
 
                 // ── 麦克风模式：按住说话 / 语音激活 / 开放麦克风 ──
@@ -280,34 +299,30 @@ fun SettingsPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         FilterChip(
-                            selected = micMode == MicMode.PTT,
-                            onClick = { scope.launch { settingsStore.setMicMode(MicMode.PTT) } },
+                            selected = pendingMicMode == MicMode.PTT,
+                            onClick = { pendingMicMode = MicMode.PTT },
                             label = { Text(stringResource(R.string.push_to_talk)) },
                         )
                         FilterChip(
-                            selected = micMode == MicMode.VAD,
-                            onClick = { scope.launch { settingsStore.setMicMode(MicMode.VAD) } },
+                            selected = pendingMicMode == MicMode.VAD,
+                            onClick = { pendingMicMode = MicMode.VAD },
                             label = { Text(stringResource(R.string.mic_mode_vad)) },
                         )
                         FilterChip(
-                            selected = micMode == MicMode.OPEN,
-                            onClick = { scope.launch { settingsStore.setMicMode(MicMode.OPEN) } },
+                            selected = pendingMicMode == MicMode.OPEN,
+                            onClick = { pendingMicMode = MicMode.OPEN },
                             label = { Text(stringResource(R.string.mic_mode_open)) },
                         )
                     }
-                    if (micMode == MicMode.VAD) {
-                        var thresholdValue by remember(vadThreshold) { mutableFloatStateOf(vadThreshold) }
+                    if (pendingMicMode == MicMode.VAD) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = stringResource(R.string.vad_threshold, thresholdValue.roundToInt()),
+                            text = stringResource(R.string.vad_threshold, pendingVadThreshold.roundToInt()),
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Slider(
-                            value = thresholdValue,
-                            onValueChange = { thresholdValue = it },
-                            onValueChangeFinished = {
-                                scope.launch { settingsStore.setVadThresholdDb(thresholdValue) }
-                            },
+                            value = pendingVadThreshold,
+                            onValueChange = { pendingVadThreshold = it },
                             valueRange = -70f..-15f,
                             steps = 54,
                         )
@@ -373,18 +388,18 @@ fun SettingsPage(
 
                 SettingsSwitchRow(
                     label = stringResource(R.string.auto_reconnect),
-                    checked = autoReconnect,
-                    onCheckedChange = onAutoReconnectChange,
+                    checked = pendingAutoReconnect,
+                    onCheckedChange = { pendingAutoReconnect = it },
                 )
                 SettingsSwitchRow(
                     label = stringResource(R.string.show_link_thumbnails),
-                    checked = showLinkThumbnails,
-                    onCheckedChange = { scope.launch { settingsStore.setShowLinkThumbnails(it) } },
+                    checked = pendingShowLinkThumbnails,
+                    onCheckedChange = { pendingShowLinkThumbnails = it },
                 )
                 SettingsSwitchRow(
                     label = stringResource(R.string.auto_load_images),
-                    checked = autoLoadImages,
-                    onCheckedChange = { scope.launch { settingsStore.setAutoLoadImages(it) } },
+                    checked = pendingAutoLoadImages,
+                    onCheckedChange = { pendingAutoLoadImages = it },
                 )
             }
         }
@@ -452,6 +467,31 @@ fun SettingsPage(
                     onClick = onNavigateToAbout,
                 )
             }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // ── 保存设置 ──
+        // 上面的开关 / 滑块只改暂存值，这里一次性写入；没有改动时按钮置灰。
+        Button(
+            onClick = {
+                scope.launch {
+                    settingsStore.setAnimeBackground(pendingAnimeBackground)
+                    settingsStore.setAudioGain(pendingAudioGain)
+                    settingsStore.setMicGain(pendingMicGain)
+                    settingsStore.setNoiseSuppression(pendingNoiseSuppression)
+                    settingsStore.setMicMode(pendingMicMode)
+                    settingsStore.setVadThresholdDb(pendingVadThreshold)
+                    settingsStore.setShowLinkThumbnails(pendingShowLinkThumbnails)
+                    settingsStore.setAutoLoadImages(pendingAutoLoadImages)
+                    onAutoReconnectChange(pendingAutoReconnect)
+                    Toast.makeText(context, R.string.settings_saved, Toast.LENGTH_SHORT).show()
+                }
+            },
+            enabled = hasUnsavedChanges,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.save_settings))
         }
 
         Spacer(Modifier.height(32.dp))

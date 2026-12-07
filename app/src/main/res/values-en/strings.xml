@@ -185,8 +185,8 @@
     <string name="share_file_title">Share %1$s</string>
 
     <!-- Notification -->
-    <string name="notif_unmute">Unmute</string>
-    <string name="notif_mute">Mute</string>
+    <string name="notif_output_off">Mute speaker</string>
+    <string name="notif_output_on">Unmute speaker</string>
     <string name="notif_status_channel">Channel: %1$s</string>
     <string name="notif_status_speaking">%1$s is talking</string>
     <string name="notif_status_speaking_whisper">%1$s is whispering</string>
@@ -194,6 +194,8 @@
     <string name="notif_status_mic_on">Microphone open</string>
     <string name="notif_status_mic_muted">Microphone muted</string>
     <string name="notif_status_output_muted">Sound off</string>
+    <string name="save_settings">Save settings</string>
+    <string name="settings_saved">Settings saved</string>
 
     <!-- ViewModel -->
     <string name="unknown_sender">Unknown</string>
