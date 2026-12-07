@@ -13,13 +13,16 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.LocaleList
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import android.widget.RemoteViews
 import android.widget.Toast
+import android.support.v4.media.session.PlaybackStateCompat
+import androidx.media.app.NotificationCompat as MediaNotificationCompat
+import android.support.v4.media.session.MediaSessionCompat
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 import dev.tslib.ConnectionState
@@ -132,6 +135,13 @@ class TsConnectionService : LifecycleService() {
      */
     @Volatile private var localizedContext: Context? = null
 
+    /**
+     * 媒体会话：小米（澎湃OS/MIUI）经典样式通知栏只渲染标准视图（高度受限），
+     * 标准操作按钮仅大视图可见，唯一例外是媒体通知 —— 系统会把它渲染成媒体卡片，
+     * 控制按钮在折叠状态下完整可见。前台通知因此使用 MediaStyle + MediaSession。
+     */
+    private var mediaSession: MediaSessionCompat? = null
+
     private var isIntentionalDisconnect = false
     private var latestStartId = 0
     @Volatile private var isStopping = false
@@ -180,6 +190,27 @@ class TsConnectionService : LifecycleService() {
         createNotificationChannel()
         audioBridge = AudioBridge(applicationContext, tsClient)
         audioBridge.initialize()
+
+        // 媒体样式通知的会话（见 mediaSession 注释）。回调直接执行控制动作：
+        // Android 13+ 的媒体卡片按钮来自 PlaybackState 的自定义动作，经回调送达。
+        mediaSession = MediaSessionCompat(this, "TS6DroidSession").apply {
+            isActive = true
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onCustomAction(action: String?, extras: Bundle?) {
+                    when (action) {
+                        ACTION_TOGGLE_MUTE -> {
+                            audioBridge.toggleMute()
+                            updateNotification()
+                        }
+                        ACTION_TOGGLE_OUTPUT -> {
+                            audioBridge.toggleOutputMute()
+                            updateNotification()
+                        }
+                        ACTION_DISCONNECT -> disconnect()
+                    }
+                }
+            })
+        }
 
         // Reconnect the moment the platform hands us a different network. Failure to
         // register is not fatal: the keepalive timeout still recovers the session.
@@ -541,6 +572,44 @@ class TsConnectionService : LifecycleService() {
         manager.notify(NOTIFICATION_ID, buildNotification())
     }
 
+    /**
+     * 同步媒体卡片状态：连接期间保持 PLAYING，卡片在通知栏中始终"激活"，
+     * 三个自定义动作（麦克风 / 扬声器 / 断开）作为卡片按钮常驻显示。
+     */
+    private fun updateMediaSession() {
+        val session = mediaSession ?: return
+        val connected = tsClient.isConnected
+        val state = PlaybackStateCompat.Builder()
+            .setActions(0L)
+            .setState(
+                if (connected) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                0L, 0f,
+            )
+            .addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    ACTION_TOGGLE_MUTE,
+                    getString(if (audioBridge.isMuted.value) R.string.unmute_mic else R.string.mute_mic),
+                    android.R.drawable.ic_btn_speak_now,
+                ).build()
+            )
+            .addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    ACTION_TOGGLE_OUTPUT,
+                    getString(if (audioBridge.isOutputMuted.value) R.string.notif_output_on else R.string.notif_output_off),
+                    android.R.drawable.ic_lock_silent_mode,
+                ).build()
+            )
+            .addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    ACTION_DISCONNECT,
+                    getString(R.string.disconnect),
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                ).build()
+            )
+            .build()
+        session.setPlaybackState(state)
+    }
+
     private fun createLocalizedContext(languageTag: String): Context {
         val locale = Locale.forLanguageTag(languageTag)
         val configuration = Configuration(resources.configuration)
@@ -596,30 +665,28 @@ class TsConnectionService : LifecycleService() {
         val micLabel = ctx.getString(if (micMuted) R.string.unmute_mic else R.string.mute_mic)
         val outputLabel = ctx.getString(if (outputMuted) R.string.notif_output_on else R.string.notif_output_off)
 
-        // 自定义通知布局：小米（澎湃OS）等国产 ROM 的经典样式通知栏不渲染标准
-        // 操作按钮，但会完整渲染 RemoteViews。三个控制按键直接做进内容里，
-        // 折叠态与展开态使用同一布局，等效于"默认展开"，任何样式下都可直接控制。
-        val views = RemoteViews(packageName, R.layout.notification_status)
-        views.setImageViewResource(R.id.notif_icon, applicationInfo.icon)
-        views.setTextViewText(R.id.notif_title, title)
-        views.setTextViewText(R.id.notif_text, text)
-        views.setTextViewText(R.id.notif_action_mic, micLabel)
-        views.setTextViewText(R.id.notif_action_output, outputLabel)
-        views.setTextViewText(R.id.notif_action_disconnect, ctx.getString(R.string.disconnect))
-        views.setOnClickPendingIntent(R.id.notif_action_mic, muteIntent)
-        views.setOnClickPendingIntent(R.id.notif_action_output, outputIntent)
-        views.setOnClickPendingIntent(R.id.notif_action_disconnect, disconnectIntent)
+        // 同步媒体卡片（按钮标签随静音状态变化）
+        updateMediaSession()
 
+        // 媒体样式通知：小米（澎湃OS/MIUI）经典样式只渲染标准视图、标准操作按钮
+        // 仅大视图可见，唯一例外是媒体通知 —— 系统渲染为媒体卡片，控制按钮在折叠
+        // 状态下完整可见。Android 13+ 的卡片按钮来自 PlaybackState 自定义动作
+        // （见 updateMediaSession / onCustomAction），addAction 兜底旧版本。
         return NotificationCompat.Builder(this, TsDroidApp.CHANNEL_ID_CONNECTION)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            // Title/text 仅作为低性能场景（手环 / AOD）的降级内容，正常渲染走自定义布局
             .setContentTitle(title)
             .setContentText(text)
-            .setContent(views)
-            .setCustomBigContentView(views)
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .addAction(0, micLabel, muteIntent)
+            .addAction(0, outputLabel, outputIntent)
+            .addAction(0, ctx.getString(R.string.disconnect), disconnectIntent)
+            .setStyle(
+                MediaNotificationCompat.MediaStyle()
+                    .setMediaSession(mediaSession?.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
             .build()
     }
 
@@ -800,7 +867,16 @@ class TsConnectionService : LifecycleService() {
         unregisterNetworkCallback()
         audioBridge.stopCapture()
         releaseWakeLock()
+        releaseMediaSession()
         WhisperManager.detach()
+    }
+
+    private fun releaseMediaSession() {
+        mediaSession?.apply {
+            isActive = false
+            release()
+        }
+        mediaSession = null
     }
 
     private fun unregisterNetworkCallback() {
@@ -813,6 +889,7 @@ class TsConnectionService : LifecycleService() {
 
     override fun onDestroy() {
         unregisterNetworkCallback()
+        releaseMediaSession()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -820,6 +897,7 @@ class TsConnectionService : LifecycleService() {
     private fun cleanupFailedConnection() {
         audioBridge.stopCapture()
         releaseWakeLock()
+        releaseMediaSession()
         WhisperManager.detach()
         isStopping = false
         restartRequestedWhileStopping = false
