@@ -31,13 +31,6 @@
   <tr>
     <td colspan="2" align="center"><sub>服务器（关闭 / 开启动漫背景）</sub></td>
   </tr>
-  <tr>
-    <td align="center"><a href="img/screenshow7.jpg"><img src="img/screenshow7.jpg" width="240" alt="悬浮窗：展开面板"/></a></td>
-    <td align="center"><a href="img/screenshow8.jpg"><img src="img/screenshow8.jpg" width="240" alt="悬浮窗：收起气泡"/></a></td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><sub>悬浮窗（展开 / 收起）</sub></td>
-  </tr>
 </table>
 </div>
 
