@@ -10,8 +10,6 @@ datastore = "1.1.1"
 coroutines = "1.9.0"
 coil = "2.7.0"
 junit = "4.13.2"
-# MediaStyle 前台通知：小米（澎湃OS）经典样式只对媒体通知在折叠态渲染控制按钮
-media = "1.7.0"
 # Pinned: 0.34+ calls BasicText-CL7eQgs (a compose-foundation 1.8 signature) and
 # crashes with NoSuchMethodError on our compose BOM 2024.12.01 (foundation 1.7.6)
 # the moment the update dialog renders. 0.33.0 is the newest release compatible
@@ -37,7 +35,6 @@ androidx-navigation-compose = { group = "androidx.navigation", name = "navigatio
 androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coil" }
-androidx-media = { group = "androidx.media", name = "media", version.ref = "media" }
 mikepenz-markdown-m3 = { group = "com.mikepenz", name = "multiplatform-markdown-renderer-m3", version.ref = "mikepenzMarkdown" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 

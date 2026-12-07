@@ -147,7 +147,6 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
-    implementation(libs.androidx.media)
     implementation(libs.mikepenz.markdown.m3)
     debugImplementation(libs.androidx.ui.tooling)
 

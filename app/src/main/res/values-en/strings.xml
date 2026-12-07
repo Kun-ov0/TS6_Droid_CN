@@ -194,6 +194,10 @@
     <string name="notif_status_mic_on">Microphone open</string>
     <string name="notif_status_mic_muted">Microphone muted</string>
     <string name="notif_status_output_muted">Sound off</string>
+    <string name="notif_btn_mic_mute">Mute</string>
+    <string name="notif_btn_mic_unmute">Unmute</string>
+    <string name="notif_btn_output_mute">Mute</string>
+    <string name="notif_btn_output_unmute">Unmute</string>
     <string name="save_settings">Save settings</string>
     <string name="settings_saved">Settings saved</string>
 

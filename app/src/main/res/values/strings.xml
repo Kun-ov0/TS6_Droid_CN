@@ -196,6 +196,10 @@
     <string name="notif_status_mic_on">Micro ouvert</string>
     <string name="notif_status_mic_muted">Micro coupé</string>
     <string name="notif_status_output_muted">Son coupé</string>
+    <string name="notif_btn_mic_mute">Mute</string>
+    <string name="notif_btn_mic_unmute">Réactiver</string>
+    <string name="notif_btn_output_mute">Couper</string>
+    <string name="notif_btn_output_unmute">Remettre</string>
     <string name="save_settings">Enregistrer les paramètres</string>
     <string name="settings_saved">Paramètres enregistrés</string>
 

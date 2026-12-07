@@ -195,6 +195,10 @@
     <string name="notif_status_mic_on">麦克风开启</string>
     <string name="notif_status_mic_muted">麦克风已静音</string>
     <string name="notif_status_output_muted">扬声器已关闭</string>
+    <string name="notif_btn_mic_mute">闭麦</string>
+    <string name="notif_btn_mic_unmute">开麦</string>
+    <string name="notif_btn_output_mute">静音</string>
+    <string name="notif_btn_output_unmute">取消静音</string>
     <string name="save_settings">保存设置</string>
     <string name="settings_saved">设置已保存</string>
 
