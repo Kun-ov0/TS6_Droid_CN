@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#FF69B4</color>
+    <!-- TS logo 蓝色图形的标准底色：白色（品牌用法为蓝标白底） -->
+    <color name="ic_launcher_background">#FFFFFF</color>
 </resources>
