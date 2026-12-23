@@ -2,34 +2,34 @@ package dev.tsdroid.viewmodel
 
 import android.app.Application
 import android.content.ContentValues
-import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Build
-import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.compose.ui.graphics.ImageBitmap
-import dev.tsdroid.bridge.AvatarCache
 import dev.tsdroid.bridge.AudioBridge
+import dev.tsdroid.bridge.encodeAvatar
 import dev.tsdroid.bridge.FileCache
 import dev.tsdroid.bridge.IconCache
 import dev.tsdroid.bridge.MicMode
 import dev.tsdroid.bridge.TsClient
 import dev.tsdroid.bridge.TsFileEntry
-import dev.tsdroid.bridge.VadGate
-import dev.tsdroid.han.R
 import dev.tsdroid.data.AwayStatus
 import dev.tsdroid.data.BookmarkStore
 import dev.tsdroid.data.MessageStore
-import dev.tsdroid.data.SettingsStore
 import dev.tsdroid.data.NicknameRules
 import dev.tsdroid.data.PrivateConversations
+import dev.tsdroid.data.ChatLinkParser
+import dev.tsdroid.data.attachmentPath
+import dev.tsdroid.data.SettingsStore
+import dev.tsdroid.data.localized
 import dev.tsdroid.data.UserAudioStore
+import dev.tsdroid.han.R
 import dev.tsdroid.service.ReconnectStatus
 import dev.tsdroid.service.TsConnectionService
 import dev.tsdroid.service.WhisperManager
@@ -43,12 +43,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -68,6 +69,7 @@ data class ChatMessage(
     val isPrivate: Boolean = false,
     val senderId: Int = 0,
     val fileAttachment: FileAttachment? = null,
+    val senderUid: String? = null,
 )
 
 sealed class DownloadState {
@@ -213,7 +215,6 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsStore = SettingsStore(application)
     private val userAudioStore = UserAudioStore(application)
     private val iconCache = IconCache(application.cacheDir)
-    private val avatarCache = AvatarCache(application.cacheDir)
     private val fileCache = FileCache(application)
     private var serverAddress: String? = null
 
@@ -268,9 +269,14 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
 
     // Channel groups (id + name), requested the same way, for the member panel.
     private val _channelGroups = MutableStateFlow<List<dev.tslib.ChannelGroup>>(emptyList())
-
     private val _channelIcons = MutableStateFlow<Map<Long, ImageBitmap>>(emptyMap())
     val channelIcons: StateFlow<Map<Long, ImageBitmap>> = _channelIcons.asStateFlow()
+
+    // Channels whose password the server demanded, and the newest such demand.
+    // A move is attempted without a password first, so admins (who may ignore
+    // channel passwords) never see a prompt at all.
+    private val _channelsNeedingPassword = MutableStateFlow<Set<Long>>(emptySet())
+    private val _passwordRequiredFor = MutableStateFlow<Long?>(null)
 
     private val _avatars = MutableStateFlow<Map<String, ImageBitmap>>(emptyMap())
     val avatars: StateFlow<Map<String, ImageBitmap>> = _avatars.asStateFlow()
@@ -285,9 +291,6 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     // Separate PTT mode from actual mute state
     val micMode: StateFlow<MicMode> = settingsStore.micMode
         .stateIn(viewModelScope, SharingStarted.Eagerly, MicMode.PTT)
-
-    val vadThresholdDb: StateFlow<Float> = settingsStore.vadThresholdDb
-        .stateIn(viewModelScope, SharingStarted.Eagerly, VadGate.DEFAULT_THRESHOLD_DB)
 
     /** true = push-to-talk (hold), false = tap to toggle. */
     val isPttMode: StateFlow<Boolean> = micMode
@@ -305,6 +308,8 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     private var persistedMutedUids = emptySet<String>()
     private var userAudioAddress: String? = null
 
+    private val _micMuted = MutableStateFlow(true)
+    val micMuted = _micMuted.asStateFlow()
     private val _isOutputMuted = MutableStateFlow(false)
     val isOutputMuted: StateFlow<Boolean> = _isOutputMuted.asStateFlow()
 
@@ -330,23 +335,11 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     private val _unreadPrivate = MutableStateFlow<Map<String, Int>>(emptyMap())
     val unreadPrivate: StateFlow<Map<String, Int>> = _unreadPrivate.asStateFlow()
 
-    val audioGain: StateFlow<Float> = settingsStore.audioGain
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 1.0f)
-
-    val micGain: StateFlow<Float> = settingsStore.micGain
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 1.0f)
-
     val showLinkThumbnails: StateFlow<Boolean> = settingsStore.showLinkThumbnails
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val autoLoadImages: StateFlow<Boolean> = settingsStore.autoLoadImages
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
-
-    val animeBackground: StateFlow<Boolean> = settingsStore.animeBackground
-        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
-
-    val noiseSuppression: StateFlow<Boolean> = settingsStore.noiseSuppression
-        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
     // File manager state
     private val _fileManagerOpen = MutableStateFlow(false)
@@ -452,15 +445,10 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
             tsClient = service.tsClient
             audioBridge = service.audioBridge
             audioBridge?.setMutedUserIds(_mutedUserIds.value)
-            audioBridge?.setMicMode(micMode.value)
-            audioBridge?.setVadThresholdDb(vadThresholdDb.value)
-            viewModelScope.launch {
-                settingsStore.micMode.collect { audioBridge?.setMicMode(it) }
-            }
-            viewModelScope.launch {
-                settingsStore.vadThresholdDb.collect { audioBridge?.setVadThresholdDb(it) }
-            }
             connectionService = service
+            viewModelScope.launch { service.avatarCache.avatars.collect { _avatars.value = it } }
+            _awayStatus.value = service.sessionStatus
+            _awayMessage.value = service.sessionAwayMessage
             queriedPermChannels.clear()
 
             viewModelScope.launch {
@@ -473,7 +461,6 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch {
                 service.tsClient.users.collect {
                     _rawUsers.value = it
-                    loadAvatars(it)
                     syncUserAudio(it)
                 }
             }
@@ -484,6 +471,16 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch {
                 // Channel groups (id + name) to name a member's channel group
                 service.tsClient.channelGroups.collect { _channelGroups.value = it }
+            }
+            viewModelScope.launch {
+                // Channels that already refused a password-less move
+                service.tsClient.channelsNeedingPassword.collect { _channelsNeedingPassword.value = it }
+            }
+            viewModelScope.launch {
+                // Newest "this channel wants its password" answer
+                service.tsClient.passwordRequiredFor.collect { id ->
+                    _passwordRequiredFor.value = id
+                }
             }
             viewModelScope.launch {
                 var bookmarkUpdated = false
@@ -544,25 +541,8 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                     if (stored.unreadPrivate.isNotEmpty()) _unreadPrivate.value = stored.unreadPrivate
                 }
             }
-            // Start audio capture if not already running. The bridge owns its own
-            // capture scope, so the mic is no longer cancelled with this ViewModel.
-            if (!service.audioBridge.isCapturing.value) {
-                service.audioBridge.startCapture(noiseSuppression.value)
-            }
-            // Apply persisted audio gain
-            service.audioBridge.gainFactor = audioGain.value
-            // Observe audio gain changes and apply live
             viewModelScope.launch {
-                audioGain.collect { gain ->
-                    service.audioBridge.gainFactor = gain
-                }
-            }
-            // Apply persisted mic gain
-            service.audioBridge.micGainFactor = micGain.value
-            viewModelScope.launch {
-                micGain.collect { gain ->
-                    service.audioBridge.micGainFactor = gain
-                }
+                service.audioBridge.isMuted.collect { _micMuted.value = it }
             }
             // Observe audio state for local talking status
             viewModelScope.launch {
@@ -612,24 +592,27 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun loadAvatars(users: List<User>) {
-        val client = tsClient ?: return
-        for (user in users) {
-            val uid = user.uid ?: continue
-            if (uid.isEmpty()) continue
-            if (user.isQuery) continue
-            if (user.avatarId.isNullOrEmpty()) continue  // no avatar on server
-            if (avatarCache.getAvatar(uid) != null) continue
-            if (avatarCache.hasNoAvatar(uid)) continue
-            Log.d(TAG, "loadAvatars: launching download for ${user.nickname}")
-            viewModelScope.launch {
-                avatarCache.loadAvatar(uid, client)
-                val avatar = avatarCache.getAvatar(uid)
-                if (avatar != null) {
-                    _avatars.value = _avatars.value + (uid to avatar)
-                    Log.i(TAG, "loadAvatars: avatar loaded for ${user.nickname}")
-                }
+    private val _avatarBusy = MutableStateFlow(false)
+    val avatarBusy = _avatarBusy.asStateFlow()
+
+    fun changeAvatar(uri: android.net.Uri, uid: String) {
+        if (_avatarBusy.value) return
+        val service = connectionService ?: return
+        _avatarBusy.value = true
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val success = try {
+                val bytes = encodeAvatar(app.contentResolver, uri)
+                service === connectionService && service.tsClient.uploadAvatar(uid, bytes, service.avatarCache)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            } finally {
+                _avatarBusy.value = false
             }
+            Toast.makeText(app.localized(), if (success) R.string.avatar_uploaded else R.string.avatar_failed,
+                Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -736,7 +719,8 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                                         sender = sender, 
                                         text = displayText, 
                                         isPrivate = true, 
-                                        senderId = id, 
+                                        senderId = id,
+                                        senderUid = _rawUsers.value.firstOrNull { it.id == id }?.uid,
                                         fileAttachment = attachment
                                     )
                                     
@@ -761,7 +745,9 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                                     // Safely create and add channel message
                                     val msg = ChatMessage(
                                         sender = sender, 
-                                        text = displayText, 
+                                        text = displayText,
+                                        senderId = senderId ?: 0,
+                                        senderUid = _rawUsers.value.firstOrNull { it.id == senderId }?.uid,
                                         fileAttachment = attachment
                                     )
                                     
@@ -803,8 +789,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                 val fileSize = json.optLong("file_size", 0)
                 val fileId = json.optString("file_id", "")
                 if (fileName.isEmpty() || fileId.isEmpty()) return null
-                val ext = fileName.substringAfterLast('.', "").lowercase()
-                val isImage = ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
+                val isImage = ChatLinkParser.isImageName(fileName)
                 FileAttachment(fileName, fileSize, fileId, isImage)
             } catch (_: Exception) { null }
         }
@@ -815,11 +800,11 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                 // Extract the ts3file:// URL (until whitespace or end of string)
                 val urlStr = text.substring(ts3Start).takeWhile { !it.isWhitespace() }
                 val uri = android.net.Uri.parse(urlStr)
-                val fileName = uri.getQueryParameter("filename") ?: return null
+                val fileName = attachmentPath(uri.getQueryParameter("path"),
+                    uri.getQueryParameter("filename") ?: return null) ?: return null
                 val fileSize = uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
                 val channelId = uri.getQueryParameter("channel")?.toLongOrNull() ?: 0L
-                val ext = fileName.substringAfterLast('.', "").lowercase()
-                val isImage = ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
+                val isImage = ChatLinkParser.isImageName(fileName)
                 FileAttachment(fileName, fileSize, fileId = "", isImage, channelId = channelId)
             } catch (_: Exception) { null }
         }
@@ -857,7 +842,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         if (text.isBlank()) return
         tsClient?.sendChannelMessage(text)
         _channelMessages.value = _channelMessages.value + ChatMessage(
-            sender = getApplication<Application>().getString(R.string.me_sender), text = text, isMe = true,
+            sender = getApplication<Application>().localized().getString(R.string.me_sender), text = text, isMe = true,
         )
         pendingOwnEchoes.addLast(PendingEcho("channel", null, text, System.currentTimeMillis()))
         scheduleSave()
@@ -879,7 +864,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         val clientId = clientIdForPeerKey(resolvedKey) ?: return
         tsClient?.sendPrivateMessage(clientId, text)
         val msg = ChatMessage(
-            sender = getApplication<Application>().getString(R.string.me_sender), text = text, isMe = true, isPrivate = true, senderId = clientId,
+            sender = getApplication<Application>().localized().getString(R.string.me_sender), text = text, isMe = true, isPrivate = true, senderId = clientId,
         )
         val current = _privateMessages.value.toMutableMap()
         current[resolvedKey] = (current[resolvedKey] ?: emptyList()) + msg
@@ -893,14 +878,26 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Move to a channel, passing its password when the channel is protected.
+     * Move to a channel, passing its password when the user has one.
      *
-     * The server rejects a move into a password-protected channel without one
-     * (`channel_invalid_password`), which surfaces through [TsClient.commandErrors]
-     * as a toast — the prompt itself is what this overload feeds.
+     * Without a password the move is attempted as-is: clients that may ignore
+     * channel passwords (admins) simply get in, like the desktop client. When the
+     * server refuses, [passwordRequiredFor] names the channel so the UI can ask
+     * for the password exactly once.
      */
     fun moveToChannel(channelId: Long, password: String?) {
         tsClient?.moveToChannel(channelId, password)
+    }
+
+    /** Channels that already refused a password-less move in this session. */
+    val channelsNeedingPassword: StateFlow<Set<Long>> = _channelsNeedingPassword.asStateFlow()
+
+    /** Channel the server just refused for lack of a password (UI clears it). */
+    val passwordRequiredFor: StateFlow<Long?> = _passwordRequiredFor.asStateFlow()
+
+    fun clearPasswordRequired() {
+        _passwordRequiredFor.value = null
+        tsClient?.clearPasswordRequired()
     }
 
     // ── 密聊 (whisper) ──────────────────────────────────────────
@@ -970,67 +967,38 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
      * the microphone and keeps it closed for as long as it lasts, because the
      * away bit alone would tell the others but not silence us.
      */
-    fun setAwayStatus(status: AwayStatus) {
+    fun setAwayStatus(status: AwayStatus, text: String) {
+        val message = if (status == AwayStatus.ONLINE) "" else text.trim()
         val previous = _awayStatus.value
         // Re-tapping the chip that is already selected must not cost a command:
         // the server counts them and its flood protection rejects the ones after
         // the budget is gone (ClientIsFlooding), which is what used to make a
         // switched status never show up on other clients.
-        if (previous == status) return
+        if (previous == status && _awayMessage.value == message) return
         _awayStatus.value = status
+        _awayMessage.value = message
+        connectionService?.sessionStatus = status
+        connectionService?.sessionAwayMessage = message
         // The microphone gate only changes when do-not-disturb is entered or left;
         // ONLINE <-> AWAY must not send a mute command on top of the status one.
         if ((previous == AwayStatus.DND) != (status == AwayStatus.DND)) {
             audioBridge?.setForcedMuted(status == AwayStatus.DND)
-            if (status != AwayStatus.DND) {
-                // Leaving DND: back to whatever the current mic mode rests at
-                // (muted in push-to-talk, open in voice activation) — unmuting
-                // blindly here would open the microphone behind the user's back.
-                audioBridge?.setMuted(isPttMode.value)
-            }
         }
-        viewModelScope.launch { tsClient?.setAway(status.away, status.message(_awayMessage.value)) }
+        viewModelScope.launch { tsClient?.setAway(status.away, status.message(message)) }
     }
 
-    /** Remember a custom away message and push it while we are actually away. */
-    fun setAwayMessage(text: String) {
-        _awayMessage.value = text
-        val status = _awayStatus.value
-        if (status == AwayStatus.ONLINE) return
-        viewModelScope.launch { tsClient?.setAway(true, status.message(text)) }
-    }
-
-    /**
-     * Text typed while密聊 is active goes to every online client target as an
-     * ordinary private message — same key, same conversation tab, same history
-     * as a message sent from the私信 tab. A group target reaches the members
-     * that hold it right now; channel targets receive voice only.
-     */
-    fun sendWhisperMessage(text: String) {
-        if (text.isBlank()) return
+    /** Snapshot recipients before confirmation. A new group member must not receive a reviewed message. */
+    fun whisperTextRecipients(): List<Pair<String, String>> {
         val targets = WhisperManager.targets
-        if (targets.isEmpty) return
-
-        val recipients = LinkedHashSet(targets.clients)
-        if (targets.groups.isNotEmpty()) {
-            _rawUsers.value.forEach { user ->
-                if (user.serverGroups.any { it in targets.groups }) {
-                    recipients += PrivateConversations.keyFor(user.uid, user.id)
-                }
+        return _rawUsers.value.asSequence()
+            .filter { it.id != myClientId }
+            .filter { user ->
+                targets.hasClient(PrivateConversations.keyFor(user.uid, user.id)) ||
+                    user.serverGroups.any(targets::hasGroup)
             }
-        }
-        for (key in recipients) {
-            if (clientIdForPeerKey(key) == null) {
-                Log.w(TAG, "Whisper target is offline, text not delivered: $key")
-                continue
-            }
-            sendPrivateMessage(key, text)
-        }
-    }
-
-    fun setAudioGain(gain: Float) {
-        audioBridge?.gainFactor = gain
-        viewModelScope.launch { settingsStore.setAudioGain(gain) }
+            .map { PrivateConversations.keyFor(it.uid, it.id) to it.nickname }
+            .distinctBy { it.first }
+            .toList()
     }
 
     fun setShowLinkThumbnails(enabled: Boolean) {
@@ -1041,22 +1009,16 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsStore.setAutoLoadImages(enabled) }
     }
 
-    fun setAnimeBackground(enabled: Boolean) {
-        viewModelScope.launch { settingsStore.setAnimeBackground(enabled) }
-    }
-
-    fun setNoiseSuppression(enabled: Boolean) {
-        viewModelScope.launch { settingsStore.setNoiseSuppression(enabled) }
-    }
-
     fun toggleVoiceMode() {
         // Quick toggle between hold-to-talk and an open microphone; the full
         // three-way choice (including voice activation) lives in Settings.
         val newMode = if (isPttMode.value) MicMode.OPEN else MicMode.PTT
         viewModelScope.launch { settingsStore.setMicMode(newMode) }
-        // When switching to PTT mode, mute. When switching to an open mic, unmute.
-        audioBridge?.setMuted(newMode == MicMode.PTT)
     }
+
+    internal fun voiceDiagnostics() = audioBridge?.diagnostics()
+
+    fun toggleMicrophone() { audioBridge?.toggleMute() }
 
     fun toggleOutputMute() {
         audioBridge?.toggleOutputMute()
@@ -1150,7 +1112,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setPushToTalk(pressed: Boolean) {
-        // Only changes mute state, NOT isPttMode — avoids UI recomposition swap
+        if (!isPttMode.value) return
         audioBridge?.setMuted(!pressed)
     }
 
@@ -1164,13 +1126,11 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
      * @return false when the whisper list is empty — the caller shows the hint
      */
     fun beginWhisperHold(): Boolean {
-        if (!WhisperManager.canHold) return false
-        viewModelScope.launch { WhisperManager.beginHoldWithMic() }
-        return true
+        return WhisperManager.beginHoldWithMic(WhisperManager.Owner.SCREEN)
     }
 
     /** Close the microphone first, then drop the whisper routing. */
-    fun endWhisperHold() = WhisperManager.endHoldWithMic()
+    fun endWhisperHold() = WhisperManager.endHoldWithMic(WhisperManager.Owner.SCREEN)
 
     /**
      * Rename ourselves for this session only (`clientupdate client_nickname`).
@@ -1219,16 +1179,15 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
             val path = "/$fileName"
             val success = client.uploadFile(channelId, path, data, overwrite = true)
             if (success) {
-                val addr = serverAddress ?: "localhost"
-                val host = addr.substringBefore(':')
-                val port = addr.substringAfter(':', "9987")
+                val endpoint = client.connectedEndpoint ?: return@launch
+                val host = endpoint.host
+                val port = (endpoint.port ?: 9987).toString()
                 val fileDateTime = System.currentTimeMillis() / 1000
                 val ts3Url = buildTs3FileUrl(host, port, channelId, "/", fileName, data.size.toLong(), fileDateTime)
 
-                val ext = fileName.substringAfterLast('.', "").lowercase()
-                val isImage = ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
+                val isImage = ChatLinkParser.isImageName(fileName)
                 val attachment = FileAttachment(fileName, data.size.toLong(), fileId = "", isImage, channelId = channelId)
-                val meSender = getApplication<Application>().getString(R.string.me_sender)
+                val meSender = getApplication<Application>().localized().getString(R.string.me_sender)
 
                 val resolvedKey = if (isPrivate && targetPeerKey != null) resolvePeerKey(targetPeerKey) else null
                 val privateTargetId = resolvedKey?.let { clientIdForPeerKey(it) }
@@ -1258,12 +1217,12 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
 
         // Return existing in-memory result if already loaded
         downloadCache[cacheKey]?.let { existing ->
-            if (existing.value is DownloadState.Done) return existing
+            if (existing.value !is DownloadState.Error) return existing
         }
 
         val state = MutableStateFlow<DownloadState>(DownloadState.Downloading)
         val client = tsClient ?: run {
-            state.value = DownloadState.Error(getApplication<Application>().getString(R.string.error_not_connected))
+            state.value = DownloadState.Error(getApplication<Application>().localized().getString(R.string.error_not_connected))
             return state
         }
 
@@ -1271,7 +1230,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         // that don't exist on this server so a crafted link can't make the
         // client pull files from an arbitrary channel
         if (attachment.channelId != 0L && _channels.value.isNotEmpty() && _channels.value.none { it.id == attachment.channelId }) {
-            state.value = DownloadState.Error(getApplication<Application>().getString(R.string.download_failed))
+            state.value = DownloadState.Error(getApplication<Application>().localized().getString(R.string.download_failed))
             return state
         }
 
@@ -1280,7 +1239,13 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.IO) {
             // Check disk cache first
             val cached = fileCache.get(host, cachePath)
-            val bytes = cached ?: client.downloadFile(channelId, "/${attachment.fileName}")
+            val bytes = cached ?: try {
+                client.downloadFile(channelId, "/" + attachment.fileName.trimStart('/'))
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
 
             if (bytes != null) {
                 // Save to disk cache if this was a fresh download
@@ -1297,8 +1262,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                     state.value = DownloadState.Done(null, dlUri)
                 }
             } else {
-                downloadCache.remove(cacheKey)
-                state.value = DownloadState.Error(getApplication<Application>().getString(R.string.download_failed))
+                state.value = DownloadState.Error(getApplication<Application>().localized().getString(R.string.download_failed))
             }
         }
         return state
@@ -1319,7 +1283,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
             contentValues.put(MediaStore.Downloads.IS_PENDING, 0)
             context.contentResolver.update(uri, contentValues, null, null)
             withContext(Dispatchers.Main) {
-                Toast.makeText(context, context.getString(R.string.file_saved, fileName), Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, context.localized().getString(R.string.file_saved, fileName), Toast.LENGTH_SHORT).show()
             }
             uri
         } catch (e: Exception) {
@@ -1359,23 +1323,37 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var fileRefreshJob: Job? = null
+
     fun closeFileManager() {
+        fileRefreshJob?.cancel()
+        _fileManagerLoading.value = false
         _fileManagerOpen.value = false
         _currentFilePath.value = "/"
         _fileList.value = emptyList()
     }
 
-    fun refreshFileList() {
+    fun refreshFileList(afterOperation: Boolean = false) {
+        if (!_fileManagerOpen.value) return
+        fileRefreshJob?.cancel()
+        _fileManagerLoading.value = false
         val client = tsClient ?: run { Log.w(TAG, "refreshFileList: tsClient is null"); return }
         val channelId = currentChannelId()
         if (channelId == 0L) { Log.w(TAG, "refreshFileList: channelId is 0"); return }
-        Log.d(TAG, "refreshFileList: channelId=$channelId path=${_currentFilePath.value}")
-        _fileManagerLoading.value = true
-        viewModelScope.launch {
-            val files = client.listFiles(channelId, _currentFilePath.value)
-            Log.d(TAG, "refreshFileList: got ${files?.size ?: "null"} files")
-            _fileList.value = files ?: emptyList()
-            _fileManagerLoading.value = false
+        val path = _currentFilePath.value
+        fileRefreshJob = viewModelScope.launch {
+            refreshDirectory(afterOperation) {
+                if (tsClient !== client || currentChannelId() != channelId) return@launch
+                _fileManagerLoading.value = true
+                try {
+                    val files = client.listFiles(channelId, path)
+                    if (isActive && tsClient === client && currentChannelId() == channelId) {
+                        _fileList.value = files ?: emptyList()
+                    }
+                } finally {
+                    if (isActive) _fileManagerLoading.value = false
+                }
+            }
         }
     }
 
@@ -1393,19 +1371,12 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         refreshFileList()
     }
 
-    /** Native file ops are fire-and-forget: refresh shortly after, then once
-     *  more in case the server was slow applying the change. */
-    private fun refreshFileListAfterOperation() {
-        refreshFileListAfterOperation()
-        viewModelScope.launch { delay(2000); refreshFileList() }
-    }
-
     fun deleteFileInChannel(name: String) {
         val client = tsClient ?: return
         val channelId = currentChannelId()
         val fullPath = _currentFilePath.value + name
         client.deleteFile(channelId, fullPath)
-        refreshFileListAfterOperation()
+        refreshFileList(afterOperation = true)
     }
 
     fun renameFileInChannel(oldName: String, newName: String) {
@@ -1413,7 +1384,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         val channelId = currentChannelId()
         val currentPath = _currentFilePath.value
         client.renameFile(channelId, currentPath + oldName, currentPath + newName)
-        refreshFileListAfterOperation()
+        refreshFileList(afterOperation = true)
     }
 
     fun createDirectoryInChannel(dirName: String) {
@@ -1427,21 +1398,21 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         } catch (e: Exception) {
             Log.e(TAG, "createDirectory failed", e)
         }
-        refreshFileListAfterOperation()
+        refreshFileList(afterOperation = true)
     }
 
     fun shareFile(targetPeerKey: String?, fileName: String, fileSize: Long) {
         val channelId = currentChannelId()
         if (channelId == 0L) return
-        val addr = serverAddress ?: return
-        val host = addr.substringBefore(':')
-        val port = addr.substringAfter(':', "9987")
+        val endpoint = tsClient?.connectedEndpoint ?: return
+        val host = endpoint.host
+        val port = (endpoint.port ?: 9987).toString()
         val currentPath = _currentFilePath.value
         val ts3Url = buildTs3FileUrl(host, port, channelId, currentPath, fileName, fileSize)
-        val ext = fileName.substringAfterLast('.', "").lowercase()
-        val isImage = ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
-        val attachment = FileAttachment(fileName, fileSize, fileId = "", isImage, channelId = channelId)
-        val meSender = getApplication<Application>().getString(R.string.me_sender)
+        val isImage = ChatLinkParser.isImageName(fileName)
+        val path = attachmentPath(currentPath, fileName) ?: return
+        val attachment = FileAttachment(path, fileSize, fileId = "", isImage, channelId = channelId)
+        val meSender = getApplication<Application>().localized().getString(R.string.me_sender)
 
         val resolvedKey = targetPeerKey?.let { resolvePeerKey(it) }
         val privateTargetId = resolvedKey?.let { clientIdForPeerKey(it) }
@@ -1543,7 +1514,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val success = client.uploadFile(channelId, path, data, overwrite = true)
             if (success) {
-                refreshFileListAfterOperation()
+                refreshFileList(afterOperation = true)
             }
         }
     }
@@ -1555,7 +1526,6 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         // keeps the status and re-applies it (see the state collector above).
         tsClient?.forgetAway()
         _awayStatus.value = AwayStatus.ONLINE
-        audioBridge?.setForcedMuted(false)
         connectionService?.disconnect()
     }
 

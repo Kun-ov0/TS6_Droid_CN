@@ -13,9 +13,12 @@ import android.media.AudioRecordingConfiguration
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import dev.tslib.AudioConfig
@@ -27,6 +30,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,7 +39,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.ArrayDeque
 import java.util.Arrays
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -48,8 +52,17 @@ class AudioBridge(
     companion object {
         private const val TAG = "AudioBridge"
         const val SAMPLE_RATE = 48000
+        // Keep playback on the media route used by 2.1.8. Communication playback
+        // defaults to the earpiece on some phones. Capture still requests AEC.
+        internal const val PLAYBACK_USAGE = AudioAttributes.USAGE_GAME
         const val CODEC_OPUS_VOICE = 4
         const val CODEC_OPUS_MUSIC = 5
+
+        /** Creating a capture effect alone does not guarantee that it is active. */
+        internal fun ensureEffectEnabled(isEnabled: () -> Boolean, enable: () -> Unit): Boolean {
+            if (!isEnabled()) enable()
+            return isEnabled()
+        }
 
         /** Output volume multiplier while another app holds transient focus (can-duck). */
         private const val DUCK_FACTOR = 0.3f
@@ -72,8 +85,7 @@ class AudioBridge(
         private const val FRAME_SIZE_MS = 20
         private const val FRAME_SIZE_SAMPLES = SAMPLE_RATE * FRAME_SIZE_MS / 1000 // 960
         private const val FRAME_SIZE_BYTES = FRAME_SIZE_SAMPLES * 2 // 16-bit PCM = 2 bytes/sample
-        private const val MAX_QUEUE_FRAMES = 10 // Max buffered frames per user
-    private const val TRACK_BUFFER_FRAMES = 8 // 160ms of output capacity
+        private const val TRACK_BUFFER_FRAMES = 3 // Honor the device minimum when larger.
 
         /**
          * Exact digital silence for this long means the system muted/silenced our
@@ -112,24 +124,17 @@ class AudioBridge(
 
     private val audioConfig = AudioConfig()
 
-    // Encoder for capture (our mic)
-    private var encoder: OpusCodec? = null
+    @Volatile private var counters = VoiceCounters()
+    private val userQueues = ConcurrentHashMap<Int, VoiceJitterBuffer>()
+    private class Speaker(val queue: VoiceJitterBuffer, config: AudioConfig) {
+        val decoder = OpusCodec(config)
+        val pcm = ShortArray(FRAME_SIZE_SAMPLES)
+    }
 
-    // Per-user decoders and raw opus queues for playback mixing
-    private val userDecoders = ConcurrentHashMap<Int, OpusCodec>()
-    private val userQueues = ConcurrentHashMap<Int, ArrayDeque<ByteArray>>()
-
-    /**
-     * Wake signal for the playback loop. Capacity 1: the loop only needs to know
-     * "there is something to do", and a full slot means it has not woken up yet,
-     * so dropping extra offers is correct. This is what lets the idle branch wait
-     * for up to 250 ms instead of polling 50 times a second.
-     */
+    // A single wake-up is enough even for simultaneous arrivals from many users.
     private val playbackWake = java.util.concurrent.ArrayBlockingQueue<Boolean>(1)
 
-    private var audioTrack: AudioTrack? = null
-    private var noiseSuppressor: NoiseSuppressor? = null
-    private var acousticEchoCanceler: AcousticEchoCanceler? = null
+    @Volatile private var audioTrack: AudioTrack? = null
 
     private var audioFocusRequest: AudioFocusRequest? = null
 
@@ -145,7 +150,6 @@ class AudioBridge(
     @Volatile
     private var duckedByFocus = false
 
-    private var playbackJob: Job? = null
 
     /**
      * Capture owns its own scope. Handing an Activity/ViewModel scope to the capture
@@ -164,7 +168,11 @@ class AudioBridge(
     @Volatile
     private var captureGeneration = 0
 
-    private var noiseSuppressionEnabled = true
+    internal data class Effects(val aec: Boolean = true, val ns: Boolean = true, val agc: Boolean = false)
+    @Volatile internal var effects = Effects()
+    @Volatile internal var speechBoost = false
+    @Volatile private var levelReading: MicLevels.Reading? = null
+    @Volatile private var activeEffects = Effects(false, false, false)
 
     /** Set by the audio-recording callback when the system silences/reroutes us. */
     @Volatile
@@ -173,6 +181,28 @@ class AudioBridge(
 
     private val audioManager: AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    @Volatile private var selectedRoute = VoiceRoute.AUTO
+    @Volatile private var legacyOutput: android.media.AudioDeviceInfo? = null
+    private val router = audioManager?.let { manager ->
+        VoiceRouter(manager) { route, device ->
+            legacyOutput = if (android.os.Build.VERSION.SDK_INT < 31) device else null
+            selectedRoute = route
+            playbackWake.offer(true)
+        }
+    }
+
+    internal fun preferRoute(route: VoiceRoute) { router?.prefer(route) }
+    internal fun awaitChannel(waiting: Boolean, confirmed: Boolean = true) {
+        transmit.restoreChannel(waiting, confirmed)
+        syncMute()
+    }
+
+    internal fun startSession() {
+        counters = VoiceCounters()
+        router?.start()
+        requestAudioFocus()
+    }
 
     private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
         override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
@@ -203,25 +233,16 @@ class AudioBridge(
      * full scale so a loud room cannot hard-clip the boosted signal.
      */
     @Volatile
-    var micGainFactor: Float = 1.0f
+    private var micGainFactor: Float = 1.0f
 
-    @Volatile
-    var micMode: MicMode = MicMode.PTT
-        private set
+    private val transmit = TransmitGate()
+    @Volatile private var vadThresholdDb = VadGate.DEFAULT_THRESHOLD_DB
 
-    @Volatile
-    var vadThresholdDb: Float = VadGate.DEFAULT_THRESHOLD_DB
-        private set
-
-    private val vadGate = VadGate()
-
-    fun setMicMode(mode: MicMode) {
-        micMode = mode
-        vadGate.reset()
-    }
-
-    fun setVadThresholdDb(db: Float) {
-        vadThresholdDb = db
+    internal fun configureInput(mode: MicMode, gain: Float, threshold: Float) {
+        micGainFactor = gain
+        vadThresholdDb = threshold
+        transmit.configure(mode, gain == 0f)
+        syncMute()
     }
 
     // Written from the service thread, read from the native audio pump thread
@@ -229,11 +250,11 @@ class AudioBridge(
     @Volatile
     private var mutedUserIds: Set<Int> = emptySet()
 
-    // Per-user playback gain in dB (keyed by client id, session-scoped)
-    private val userGainsDb = ConcurrentHashMap<Int, Float>()
+    // Per-user linear playback gain (keyed by client id, session-scoped)
+    private val userGains = ConcurrentHashMap<Int, Float>()
 
     fun setUserGainDb(userId: Int, db: Float) {
-        if (db == 0f) userGainsDb.remove(userId) else userGainsDb[userId] = db
+        if (db == 0f) userGains.remove(userId) else userGains[userId] = VadGate.dbToGain(db)
     }
 
     /**
@@ -241,28 +262,12 @@ class AudioBridge(
      * server, so recycled client ids never inherit old state.
      */
     fun pruneUsers(activeIds: Set<Int>) {
-        for (id in userDecoders.keys) {
-            if (id !in activeIds) {
-                userDecoders.remove(id)?.let { decoder ->
-                    try { decoder.close() } catch (_: Exception) {}
-                }
-            }
-        }
-        userQueues.keys.retainAll(activeIds)
-        userGainsDb.keys.retainAll(activeIds)
+        if (userQueues.keys.retainAll(activeIds)) playbackWake.offer(true)
+        userGains.keys.retainAll(activeIds)
     }
 
     private val _isMuted = MutableStateFlow(true) // Start muted (PTT default)
     val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
-
-    /**
-     * Hard "do not disturb" gate. While set, no path reaches the encoder —
-     * push-to-talk presses, hold-to-whisper and an open microphone all call
-     * [setMuted] internally, so a flag on the mute state alone would be undone
-     * by the first press. DND has to win against those.
-     */
-    @Volatile
-    private var forcedMuted = false
 
     private val _isOutputMuted = MutableStateFlow(false)
     val isOutputMuted: StateFlow<Boolean> = _isOutputMuted.asStateFlow()
@@ -294,45 +299,20 @@ class AudioBridge(
     val micStatus: StateFlow<MicStatus> = _micStatus.asStateFlow()
 
     fun initialize() {
-        try {
-            // Explicitly release any old audio stream resources if lingering
-            audioTrack?.stop()
-            audioTrack?.release()
-            audioTrack = null
-
-            encoder = OpusCodec(audioConfig)
-            initAudioTrack()
-            startPlaybackLoop()
-            // Push-mode receive: frames are handed to [audioSink] the moment
-            // they arrive. This is also the only way to tell a whisper packet
-            // from a channel broadcast — the event path carries no such flag.
-            tsClient.setAudioSink(audioSink)
-            // Field diagnostics: a silent session with the volume keys still
-            // showing media almost always means this line says track=null or
-            // callVol=0 — the init error (if any) is logged just above.
-            audioManager?.let { manager ->
-                Log.i(
-                    TAG,
-                    "Voice path init: mode=${manager.mode} track=${audioTrack != null} " +
-                        "callVol=${manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/" +
-                        manager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL),
-                )
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Audio init failed — playback stays down until re-join", e)
-            // We don't throw here to prevent JE_AppCustomException
-        }
+        tsClient.setAudioSink(audioSink)
+        startPlaybackLoop()
     }
 
-    /**
-     * Native-side callback. Runs on the native pump thread, so it only queues
-     * the frame and wakes the playback loop — decoding and mixing stay on the
-     * playback thread. `seq` is not used yet: frame-loss concealment would
-     * consume it, and playback already drops stale frames when it falls behind.
-     */
+    // Native callback never blocks on decoding, mixing or AudioTrack.
     private val audioSink = object : dev.tslib.AudioSink {
         override fun onAudioFrame(userId: Int, seq: Int, data: ByteArray, isWhisper: Boolean) {
-            playAudio(userId, data)
+            if (data.isEmpty() || userId in mutedUserIds || _isOutputMuted.value ||
+                gainFactor == 0f || outputSuspendedByFocus) return
+            val stats = counters
+            stats.received.incrementAndGet()
+            userQueues.getOrPut(userId) { VoiceJitterBuffer(stats) }
+                .offer(seq, data, SystemClock.elapsedRealtime())
+            playbackWake.offer(true)
         }
     }
 
@@ -344,7 +324,7 @@ class AudioBridge(
      * and the mic can no longer be killed by a dead Activity/ViewModel scope.
      */
     @SuppressLint("MissingPermission")
-    fun startCapture(noiseSuppressionEnabled: Boolean = true) {
+    fun startCapture() {
         synchronized(captureLock) {
             if (_isCapturing.value) return
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -354,19 +334,23 @@ class AudioBridge(
                 return
             }
 
-            this.noiseSuppressionEnabled = noiseSuppressionEnabled
             recordingConfigDirty = false
             _isCapturing.value = true
             _micStatus.value = MicStatus.STARTING
             val generation = ++captureGeneration
             registerRecordingCallback()
-            requestAudioFocus()
             captureJob = captureScope.launch { runCaptureLoop(generation) }
-            Log.i(TAG, "Capture requested (generation=$generation, noiseSuppression=$noiseSuppressionEnabled)")
+            Log.i(TAG, "Capture requested (generation=$generation)")
         }
     }
 
     fun stopCapture() {
+        transmit.switch()
+        _isMuted.value = true
+        router?.stop()
+        abandonAudioFocus()
+        userQueues.clear()
+        playbackWake.offer(true)
         val job: Job?
         val handle: MicHandle?
         synchronized(captureLock) {
@@ -396,12 +380,6 @@ class AudioBridge(
         _isLocalVoiceActive.value = false
         resetInputLevel()
         _micStatus.value = MicStatus.IDLE
-        // Focus and echo cancellation belong to the session, so they are released
-        // here rather than in the capture loop.
-        abandonAudioFocus()
-        acousticEchoCanceler?.release()
-        acousticEchoCanceler = null
-        vadGate.reset()
         Log.i(TAG, "Capture stopped")
     }
 
@@ -478,125 +456,162 @@ class AudioBridge(
     /** Reads frames and sends them; returns RECOVER when the capture path went bad. */
     private suspend fun pumpFrames(handle: MicHandle, generation: Int): CaptureOutcome {
         val record = handle.record
-        val codec = encoder
-        if (codec == null) {
-            Log.e(TAG, "Cannot capture: Opus encoder is not initialized")
-            return CaptureOutcome.STOP
-        }
+        // Codec prediction state and VAD pre-roll must not cross recipients.
+        var codec: OpusCodec? = null
+        try {
+            val vadGate = VadGate()
+            val leveler = SpeechLeveler()
+            val levels = MicLevels()
+            var previous: TransmitGate.Ticket? = null
+            val buffer = ShortArray(FRAME_SIZE_SAMPLES)
+            val encoderInput = ByteArray(FRAME_SIZE_BYTES)
+            var silentFrames = 0
+            var emptyReads = 0
+            var framesInSession = 0
+            var lastManualGain = -1f
+            var lastBoost = false
 
-        val buffer = ShortArray(FRAME_SIZE_SAMPLES)
-        var silentFrames = 0
-        var emptyReads = 0
-        var framesInSession = 0
-
-        while (isLoopActive() && isCurrentGeneration(generation) && _isCapturing.value) {
-            val read = try {
-                record.read(buffer, 0, FRAME_SIZE_SAMPLES)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                Log.e(TAG, "Microphone read failed", t)
-                return CaptureOutcome.RECOVER
-            }
-
-            if (read < 0) {
-                Log.e(TAG, "Microphone read returned error $read")
-                return CaptureOutcome.RECOVER
-            }
-
-            if (read == 0) {
-                // An empty read means the record is stopped or no longer fed.
-                emptyReads++
-                if (emptyReads >= EMPTY_READS_BEFORE_RECOVERY) {
-                    Log.w(TAG, "Microphone stopped delivering samples ($emptyReads empty reads)")
-                    return CaptureOutcome.RECOVER
-                }
-                delay(FRAME_SIZE_MS.toLong()) // Avoid a hot spin
-                continue
-            }
-
-            emptyReads = 0
-            framesInSession++
-            if (read < FRAME_SIZE_SAMPLES) {
-                Arrays.fill(buffer, read, FRAME_SIZE_SAMPLES, 0.toShort())
-            }
-
-            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                Log.w(TAG, "Microphone is no longer recording (state=${record.recordingState})")
-                return CaptureOutcome.RECOVER
-            }
-
-            if (recordingConfigDirty && framesInSession > FRAMES_BEFORE_CONFIG_RECOVERY) {
-                recordingConfigDirty = false
-                Log.w(TAG, "Audio recording configuration changed; rebuilding microphone")
-                return CaptureOutcome.RECOVER
-            }
-
-            if (!_isMuted.value && !forcedMuted && micGainFactor != 0f) {
-                // Microphone gain is applied before the VAD gate and the encoder
-                // so "turn it up and be heard" behaves the same in every mic mode.
-                // (micGainFactor == 0 means the user pulled the slider to 0%.)
+            while (isLoopActive() && isCurrentGeneration(generation) && _isCapturing.value) {
+                if (handle.applied != effects) applyEffects(handle)
+                val ticket = transmit.ticket
                 val micGain = micGainFactor
-                if (micGain != 1f) {
-                    for (i in 0 until read) {
-                        // softClip keeps a boosted signal from wrapping around
-                        buffer[i] = softClip(buffer[i] * micGain)
-                    }
+                val boost = SpeechLeveler.enabled(speechBoost, activeEffects.agc, micGain)
+                if (lastManualGain != micGain || lastBoost != boost) {
+                    // Only settings are logged. Speech levels stay in the in-memory meter.
+                    Log.i(TAG, "Mic gain: manual=$micGain softwareBoost=$boost systemAgc=${activeEffects.agc}")
+                    lastManualGain = micGain
+                    lastBoost = boost
+                    leveler.reset()
+                    levels.reset()
+                    levelReading = null
                 }
-
-                var energy = 0L
-                for (i in 0 until read) {
-                    energy += buffer[i].toLong() * buffer[i].toLong()
-                }
-                val rms = Math.sqrt(energy.toDouble() / read)
-                publishInputLevel(rms)
-
-                if (isDigitalSilence(buffer, read)) {
-                    silentFrames++
-                    if (silentFrames >= SILENT_FRAMES_BEFORE_RECOVERY) {
-                        Log.w(
-                            TAG,
-                            "Microphone is delivering digital silence " +
-                                "(${silentFrames * FRAME_SIZE_MS} ms); rebuilding",
-                        )
-                        return CaptureOutcome.RECOVER
-                    }
-                } else {
-                    silentFrames = 0
-                }
-
-                if (micMode == MicMode.VAD) {
-                    // Voice activation: the gate — not this loop — decides which
-                    // frames leave the device, and it replays the pre-roll so a
-                    // word onset that started below the threshold is not clipped.
-                    vadGate.openThresholdDb = vadThresholdDb
-                    val toSend = vadGate.process(buffer, System.currentTimeMillis())
-                    if (toSend != null) {
-                        for (frame in toSend) {
-                            try {
-                                tsClient.sendAudio(codec.encode(shortsToBytes(frame)), CODEC_OPUS_VOICE)
-                            } catch (_: Exception) {
-                            }
+                if (previous !== ticket) {
+                    // The hardware ring may contain samples from before the switch.
+                    // Drain only what is already buffered; never wait for a new frame.
+                    if (previous != null && !ticket.muted) {
+                        var remaining = record.bufferSizeInFrames
+                        while (remaining > 0) {
+                            val drained = record.read(buffer, 0, minOf(remaining, buffer.size), AudioRecord.READ_NON_BLOCKING)
+                            if (drained <= 0) break
+                            remaining -= drained
                         }
                     }
-                    _isLocalVoiceActive.value = vadGate.isActive
-                } else {
-                    _isLocalVoiceActive.value = rms > 150.0 // Adjusted threshold for voice activity
-
-                    val pcmBytes = shortsToBytes(buffer)
-                    try {
-                        val encoded = codec.encode(pcmBytes)
-                        tsClient.sendAudio(encoded, CODEC_OPUS_VOICE)
-                    } catch (_: Exception) {
-                    }
+                    vadGate.reset()
+                    leveler.reset()
+                    levels.reset()
+                    levelReading = null
+                    silentFrames = 0
+                    previous = ticket
+                    codec?.close()
+                    codec = null
                 }
-            } else {
-                silentFrames = 0
-                vadGate.reset()
-                _isLocalVoiceActive.value = false
-                resetInputLevel()
+                val read = try {
+                    record.read(buffer, 0, FRAME_SIZE_SAMPLES)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    Log.e(TAG, "Microphone read failed", t)
+                    return CaptureOutcome.RECOVER
+                }
+
+                if (read < 0) {
+                    Log.e(TAG, "Microphone read returned error $read")
+                    return CaptureOutcome.RECOVER
+                }
+
+                if (read == 0) {
+                    // An empty read means the record is stopped or no longer fed.
+                    emptyReads++
+                    if (emptyReads >= EMPTY_READS_BEFORE_RECOVERY) {
+                        Log.w(TAG, "Microphone stopped delivering samples ($emptyReads empty reads)")
+                        return CaptureOutcome.RECOVER
+                    }
+                    delay(FRAME_SIZE_MS.toLong()) // Avoid a hot spin
+                    continue
+                }
+
+                emptyReads = 0
+                framesInSession++
+                if (read < FRAME_SIZE_SAMPLES) {
+                    Arrays.fill(buffer, read, FRAME_SIZE_SAMPLES, 0.toShort())
+                }
+
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    Log.w(TAG, "Microphone is no longer recording (state=${record.recordingState})")
+                    return CaptureOutcome.RECOVER
+                }
+
+                if (recordingConfigDirty && framesInSession > FRAMES_BEFORE_CONFIG_RECOVERY) {
+                    recordingConfigDirty = false
+                    Log.w(TAG, "Audio recording configuration changed; rebuilding microphone")
+                    return CaptureOutcome.RECOVER
+                }
+
+                if (transmit.accepts(ticket) && isCurrentGeneration(generation)) {
+                    // Microphone gain is applied before the VAD gate and the encoder
+                    // so "turn it up and be heard" behaves the same in every mic mode.
+                    // (micGainFactor == 0 means the user pulled the slider to 0%.)
+                    levels.capture(buffer)
+                    if (micGain != 1f) {
+                        for (i in 0 until read) {
+                            // softClip keeps a boosted signal from wrapping around
+                            buffer[i] = softClip(buffer[i] * micGain)
+                        }
+                    }
+
+                    var energy = 0L
+                    for (i in 0 until read) {
+                        energy += buffer[i].toLong() * buffer[i].toLong()
+                    }
+                    val rms = Math.sqrt(energy.toDouble() / read)
+                    publishInputLevel(rms)
+
+                    if (isDigitalSilence(buffer, read)) {
+                        silentFrames++
+                        if (silentFrames >= SILENT_FRAMES_BEFORE_RECOVERY) {
+                            Log.w(
+                                TAG,
+                                "Microphone is delivering digital silence " +
+                                    "(${silentFrames * FRAME_SIZE_MS} ms); rebuilding",
+                            )
+                            return CaptureOutcome.RECOVER
+                        }
+                    } else {
+                        silentFrames = 0
+                    }
+
+                    val encoder = codec ?: OpusCodec(audioConfig).also { codec = it }
+                    fun send(frame: ShortArray) {
+                        if (!transmit.accepts(ticket)) return
+                        leveler.apply(frame, boost)
+                        try {
+                            val encoded = encoder.encode(shortsToBytes(frame, encoderInput))
+                            levels.encoded(frame)
+                            tsClient.sendAudio(encoded, CODEC_OPUS_VOICE, transmit, ticket, counters)
+                        } catch (e: Exception) {
+                            reportEncodeError(e)
+                        }
+                    }
+                    if (ticket.mode == MicMode.VAD && ticket.route == TransmitGate.Route.CHANNEL) {
+                        vadGate.openThresholdDb = vadThresholdDb
+                        val toSend = vadGate.process(buffer, SystemClock.elapsedRealtime())
+                        if (toSend == null) leveler.reset() else for (frame in toSend) send(frame)
+                        _isLocalVoiceActive.value = vadGate.isActive
+                    } else {
+                        _isLocalVoiceActive.value = rms > 150.0
+                        send(buffer)
+                    }
+                    levels.next()?.let { levelReading = it }
+                } else {
+                    silentFrames = 0
+                    vadGate.reset()
+                    _isLocalVoiceActive.value = false
+                    resetInputLevel()
+                }
             }
+            return CaptureOutcome.STOP
+        } finally {
+            codec?.close()
         }
-        return CaptureOutcome.STOP
     }
 
     /**
@@ -620,6 +635,7 @@ class AudioBridge(
 
     /** Nothing is being transmitted, so the meter reads zero — immediately. */
     private fun resetInputLevel() {
+        levelReading = null
         smoothedLevel = 0f
         levelFrameCount = 0
         if (_inputLevel.value != 0f) _inputLevel.value = 0f
@@ -644,37 +660,47 @@ class AudioBridge(
             runCatching { record.release() }
             throw IllegalStateException("AudioRecord is not initialized (state=$state)")
         }
+        val handle = MicHandle(record)
         try {
+            val id = record.audioSessionId
+            handle.echoCanceler = runCatching { AcousticEchoCanceler.create(id) }.getOrNull()
+            handle.noiseSuppressor = runCatching { NoiseSuppressor.create(id) }.getOrNull()
+            handle.gainControl = runCatching { AutomaticGainControl.create(id) }.getOrNull()
+            applyEffects(handle)
             record.startRecording()
+            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                "AudioRecord did not start recording (state=${record.recordingState})"
+            }
+            return handle
         } catch (t: Throwable) {
-            runCatching { record.release() }
+            handle.close()
             throw t
         }
-        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            val state = record.recordingState
-            runCatching { record.release() }
-            throw IllegalStateException("AudioRecord did not start recording (state=$state)")
-        }
-        attachNoiseSuppressor(record)
-        attachEchoCanceler(record)
-        return MicHandle(record)
     }
 
-    private fun attachNoiseSuppressor(record: AudioRecord) {
-        noiseSuppressor?.release()
-        noiseSuppressor = null
-        if (noiseSuppressionEnabled && NoiseSuppressor.isAvailable()) {
-            try {
-                NoiseSuppressor.create(record.audioSessionId)?.also {
-                    noiseSuppressor = it
-                    Log.i(TAG, "NoiseSuppressor enabled (session=${record.audioSessionId})")
+    // Only the capture worker touches effect instances, including live setting changes.
+    private fun applyEffects(handle: MicHandle) {
+        val desired = effects
+        fun apply(effect: AudioEffect?, requested: Boolean): Boolean {
+            if (effect == null) return false
+            return try {
+                if (requested) ensureEffectEnabled({ effect.enabled }) { effect.setEnabled(true) }
+                else {
+                    if (effect.enabled) effect.setEnabled(false)
+                    effect.enabled
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to create NoiseSuppressor", e)
+                Log.w(TAG, "Audio effect control unavailable", e)
+                false
             }
-        } else {
-            Log.i(TAG, "NoiseSuppressor skipped: enabled=$noiseSuppressionEnabled, available=${NoiseSuppressor.isAvailable()}")
         }
+        activeEffects = Effects(
+            apply(handle.echoCanceler, desired.aec),
+            apply(handle.noiseSuppressor, desired.ns),
+            apply(handle.gainControl, desired.agc),
+        )
+        handle.applied = desired
+        Log.i(TAG, "Audio effects requested=$desired active=$activeEffects")
     }
 
     /** @return true when the loop must stop instead of retrying. */
@@ -741,30 +767,6 @@ class AudioBridge(
     }
 
     private enum class CaptureOutcome { STOP, RECOVER }
-
-    /**
-     * Attach echo cancellation for the session, independently of the
-     * noise-suppression toggle: without it, speaker playback bleeds into the
-     * microphone and remote users hear themselves. USAGE_VOICE_COMMUNICATION
-     * implies AEC on most devices, but that is not guaranteed everywhere, so
-     * attach the effect whenever the platform offers one.
-     */
-    private fun attachEchoCanceler(record: AudioRecord) {
-        acousticEchoCanceler?.release()
-        acousticEchoCanceler = null
-        if (AcousticEchoCanceler.isAvailable()) {
-            try {
-                AcousticEchoCanceler.create(record.audioSessionId)?.also {
-                    acousticEchoCanceler = it
-                    Log.i(TAG, "AcousticEchoCanceler enabled (session=${record.audioSessionId})")
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to create AcousticEchoCanceler", e)
-            }
-        } else {
-            Log.i(TAG, "AcousticEchoCanceler not available on this device")
-        }
-    }
 
     /**
      * Hold audio focus for the duration of a voice session: without it, incoming
@@ -851,14 +853,17 @@ class AudioBridge(
         if (suspend) {
             // Discard anything queued — a resume after a focus gap must not replay
             // audio the user has already missed.
-            for ((_, queue) in userQueues) {
-                synchronized(queue) { queue.clear() }
-            }
+            userQueues.values.forEach { it.clear() }
+            playbackWake.offer(true)
         }
     }
 
     /** Owns one [AudioRecord]; [close] is idempotent so either owner may call it. */
     private class MicHandle(val record: AudioRecord) {
+        var echoCanceler: AudioEffect? = null
+        var noiseSuppressor: AudioEffect? = null
+        var gainControl: AudioEffect? = null
+        var applied: Effects? = null
         private val closed = AtomicBoolean(false)
         private val stopped = AtomicBoolean(false)
 
@@ -871,23 +876,45 @@ class AudioBridge(
         fun close() {
             requestStop()
             if (!closed.compareAndSet(false, true)) return
+            runCatching { echoCanceler?.release() }
+            runCatching { noiseSuppressor?.release() }
+            runCatching { gainControl?.release() }
             runCatching { record.release() }.onFailure { Log.w(TAG, "AudioRecord.release failed", it) }
         }
     }
 
+    private var trackRoute: VoiceRoute? = null
+    private var preferredId: Int? = null
+
+    private fun closeTrack() {
+        val old = audioTrack
+        audioTrack = null
+        runCatching { old?.pause() }
+        runCatching { old?.flush() }
+        runCatching { old?.release() }
+        trackRoute = null
+    }
+
     private fun initAudioTrack() {
+        trackRoute = selectedRoute
         val minBuf = AudioTrack.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        audioTrack = buildAudioTrack(minBuf, lowLatency = true)
+        audioTrack = runCatching { buildAudioTrack(minBuf, lowLatency = true) }
+            .onFailure { Log.w(TAG, "Low-latency voice track rejected", it) }.getOrNull()
         if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
             // Some devices reject PERFORMANCE_MODE_LOW_LATENCY for voice-usage
             // tracks — fall back to a plain track rather than going silent
             Log.w(TAG, "Low-latency voice track not initialized; retrying without performance mode")
             audioTrack?.release()
             audioTrack = buildAudioTrack(minBuf, lowLatency = false)
+        }
+        val output = legacyOutput
+        preferredId = output?.id
+        if (output != null && audioTrack?.setPreferredDevice(output) != true) {
+            Log.w(TAG, "Preferred audio output unavailable")
         }
         audioTrack?.play()
     }
@@ -896,7 +923,7 @@ class AudioBridge(
         val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setUsage(if (trackRoute == VoiceRoute.AUTO) PLAYBACK_USAGE else AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -920,152 +947,155 @@ class AudioBridge(
      * single thread so no synchronization is needed on decoders.
      */
     private fun startPlaybackLoop() {
-        playbackJob = playbackScope.launch {
-            val mixBuffer = ShortArray(FRAME_SIZE_SAMPLES)
-            val decodeBuffer = ShortArray(FRAME_SIZE_SAMPLES)
-
-            while (isActive) {
-                var hasData = false
-                mixBuffer.fill(0)
-
-                for ((userId, queue) in userQueues) {
-                    val opusData = synchronized(queue) { queue.pollFirst() } ?: continue
-                    val decoder = userDecoders.getOrPut(userId) { OpusCodec(audioConfig) }
-                    try {
-                        val pcmBytes = decoder.decode(opusData)
-                        bytesToShorts(pcmBytes, decodeBuffer)
-                        hasData = true
-                        // Per-user gain (dB) applied before summing
-                        val gainDb = userGainsDb[userId]
-                        if (gainDb != null && gainDb != 0f) {
-                            val g = VadGate.dbToGain(gainDb)
-                            for (i in mixBuffer.indices) {
-                                val sum = mixBuffer[i] + (decodeBuffer[i] * g).toInt()
-                                mixBuffer[i] = sum.coerceIn(
-                                    Short.MIN_VALUE.toInt(),
-                                    Short.MAX_VALUE.toInt(),
-                                ).toShort()
-                            }
-                        } else {
-                            // Mix: sum with clipping
-                            for (i in mixBuffer.indices) {
-                                val sum = mixBuffer[i].toInt() + decodeBuffer[i].toInt()
-                                mixBuffer[i] = sum.coerceIn(
-                                    Short.MIN_VALUE.toInt(),
-                                    Short.MAX_VALUE.toInt(),
-                                ).toShort()
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                if (hasData && !outputSuspendedByFocus) {
-                    // Focus ducking multiplies the user gain — audio stays
-                    // faintly audible under another app's short prompt
-                    val gain = gainFactor * (if (duckedByFocus) DUCK_FACTOR else 1f)
-                    if (gain != 1.0f) {
-                        for (i in mixBuffer.indices) {
-                            mixBuffer[i] = softClip(mixBuffer[i] * gain)
+        playbackScope.launch {
+            val mixer = VoiceMixer(FRAME_SIZE_SAMPLES)
+            val speakers = mutableMapOf<Int, Speaker>()
+            var nextMix = 0L
+            try {
+                while (isActive) {
+                    if (trackRoute != selectedRoute || preferredId != legacyOutput?.id || _isOutputMuted.value || outputSuspendedByFocus ||
+                        !tsClient.isConnected) {
+                        if (audioTrack != null) closeTrack()
+                    }
+                    // Decoder creation, use and destruction all run on this single worker.
+                    speakers.entries.removeAll { (id, speaker) ->
+                        (userQueues[id] !== speaker.queue).also { stale ->
+                            if (stale) runCatching { speaker.decoder.close() }
                         }
                     }
-                    val bytes = shortsToBytes(mixBuffer)
-                    audioTrack?.write(bytes, 0, bytes.size)
-                } else {
-                    // No audio data — block until a frame arrives (playAudio
-                    // offers the wake signal) or the idle safety-net timeout
-                    // elapses. Speech onset stays instant because the offer
-                    // wakes this loop immediately; the long timeout only keeps
-                    // pure silence at ~4 wakeups/s instead of 50.
-                    playbackWake.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    val now = SystemClock.elapsedRealtime()
+                    val wait = userQueues.values.minOfOrNull { it.waitMs(now) } ?: Long.MAX_VALUE
+                    if (wait == Long.MAX_VALUE) {
+                        playbackWake.take()
+                        continue
+                    }
+                    if (wait > 0 || nextMix > now) {
+                        playbackWake.poll(maxOf(wait, nextMix - now), java.util.concurrent.TimeUnit.MILLISECONDS)
+                        continue
+                    }
+
+                    var count = 0
+                    for ((id, queue) in userQueues) {
+                        val frame = queue.poll(now) ?: continue
+                        if (id in mutedUserIds || queue !== userQueues[id]) continue
+                        try {
+                            val speaker = speakers.getOrPut(id) { Speaker(queue, audioConfig) }
+                            if (speaker.queue !== queue) continue
+                            val data = frame.data
+                            if (data == null) {
+                                VoiceMixer.fadeOut(speaker.pcm)
+                            } else {
+                                val decoded = if (frame.fec) {
+                                    counters.fecAttempts.incrementAndGet()
+                                    speaker.decoder.decodePrevious(data)
+                                } else speaker.decoder.decode(data)
+                                bytesToShorts(decoded, speaker.pcm)
+                            }
+                            mixer.add(speaker.pcm, userGains[id] ?: 1f)
+                            count++
+                        } catch (e: Exception) {
+                            if (counters.decodeErrors.incrementAndGet() % 100 == 1L) Log.w(TAG, "Opus decode failed", e)
+                            speakers.remove(id)?.let { runCatching { it.decoder.close() } }
+                        }
+                    }
+                    if (count == 0) continue
+                    nextMix = maxOf(nextMix + FRAME_SIZE_MS, now + FRAME_SIZE_MS - 2)
+                    val pcm = mixer.finish(gainFactor * if (duckedByFocus) DUCK_FACTOR else 1f)
+                    if (_isOutputMuted.value || outputSuspendedByFocus || !tsClient.isConnected) continue
+                    try {
+                        if (audioTrack == null) initAudioTrack()
+                        check(audioTrack?.write(pcm, 0, pcm.size) == pcm.size)
+                    } catch (e: Exception) {
+                        counters.playbackErrors.incrementAndGet()
+                        Log.w(TAG, "Restarting failed playback track", e)
+                        closeTrack()
+                        userQueues.values.forEach { it.clear() }
+                        delay(250)
+                    }
                 }
+            } finally {
+                speakers.values.forEach { runCatching { it.decoder.close() } }
+                closeTrack()
             }
         }
     }
 
-    /**
-     * Queue an opus packet for a specific user. Called from any thread;
-     * decoding happens on the playback thread.
-     */
+    private fun reportEncodeError(error: Exception) {
+        if (counters.encodeErrors.incrementAndGet() % 100 == 1L) Log.w(TAG, "Opus encode failed", error)
+    }
+
     fun setMutedUserIds(userIds: Set<Int>) {
         mutedUserIds = userIds
-    }
-
-    fun playAudio(userId: Int, opusData: ByteArray) {
-        if (userId in mutedUserIds) return
-        if (_isOutputMuted.value) return // Global output mute — discard incoming audio
-        if (gainFactor == 0f) return // Speaker slider at 0% — same as muted, skip the work
-        if (outputSuspendedByFocus) return // Another app holds focus — discard instead of queueing
-        val queue = userQueues.getOrPut(userId) { ArrayDeque() }
-        synchronized(queue) {
-            // Keep the queue bounded and always favour the freshest audio: once it is full,
-            // drop the oldest frames so the listener stays near "now". The previous code
-            // silently discarded the *new* frame instead, which made a backlogged user go
-            // permanently silent until the queue drained.
-            while (queue.size >= MAX_QUEUE_FRAMES) {
-                queue.removeFirst()
-            }
-            queue.addLast(opusData)
-        }
-        // Wake the playback loop out of its idle wait so onset is immediate.
-        // Offer (never put) so a full slot can never block the audio callback.
+        userIds.forEach { userQueues.remove(it) }
         playbackWake.offer(true)
     }
 
-    fun setMuted(muted: Boolean) {
+    internal data class Diagnostics(
+        val input: Int?, val output: Int?, val effects: Effects?, val ticket: TransmitGate.Ticket,
+        val levels: MicLevels.Reading?, val manualGain: Float, val softwareBoost: Boolean,
+        val sent: Long, val received: Long, val missing: Long, val dropped: Long, val fec: Long,
+        val bufferMs: Int?, val encodeErrors: Long, val decodeErrors: Long, val playbackErrors: Long,
+    )
+
+    internal fun diagnostics(): Diagnostics {
+        val stats = counters
+        val handle = mic
+        return Diagnostics(
+            runCatching { handle?.record?.routedDevice?.type }.getOrNull(),
+            runCatching { audioTrack?.routedDevice?.type }.getOrNull(),
+            activeEffects.takeIf { handle != null }, transmit.ticket,
+            levelReading.takeIf { handle != null && !transmit.ticket.muted }, micGainFactor,
+            handle != null && SpeechLeveler.enabled(speechBoost, activeEffects.agc, micGainFactor),
+            stats.sent.get(), stats.received.get(), stats.missing.get(), stats.discarded.get(),
+            stats.fecAttempts.get(), userQueues.values.maxOfOrNull { it.targetMs },
+            stats.encodeErrors.get(), stats.decodeErrors.get(), stats.playbackErrors.get(),
+        )
+    }
+
+    private fun syncMute() {
+        val muted = transmit.ticket.muted
+        if (_isMuted.value == muted) return
         _isMuted.value = muted
         tsClient.setInputMuted(muted)
     }
 
-    fun toggleMute() {
-        val newState = !_isMuted.value
-        _isMuted.value = newState
-        tsClient.setInputMuted(newState)
+    internal fun newSession() {
+        transmit.newSession()
+        syncMute()
     }
 
-    /**
-     * Enter or leave the do-not-disturb gate (see [forcedMuted]).
-     *
-     * Turning it on also mutes right away so the UI and the server agree.
-     * Turning it off deliberately leaves the mute state alone: the caller knows
-     * whether the resting state is "muted" (push-to-talk) or "open", and
-     * unmuting here would open the microphone behind their back.
-     */
+    fun setMuted(muted: Boolean) {
+        transmit.mute(muted)
+        syncMute()
+    }
+
+    fun toggleMute() = setMuted(!_isMuted.value)
+
     fun setForcedMuted(muted: Boolean) {
-        forcedMuted = muted
-        if (muted) setMuted(true)
+        transmit.force(muted)
+        syncMute()
     }
 
-    // Mute state to restore when a hold-to-whisper press ends; null = no hold is
-    // live. Remembered rather than assumed muted, so a user who talks hands-free
-    // (voice activation / open mic) keeps the microphone open afterwards.
-    private var muteBeforeWhisperHold: Boolean? = null
-
-    /**
-     * Open the microphone for a hold-to-whisper press.
-     *
-     * The whisper routing is applied by [WhisperManager] before this runs, so the
-     * very first frame is already going to the target set.
-     */
-    fun beginWhisperHold() {
-        if (muteBeforeWhisperHold != null) return
-        muteBeforeWhisperHold = _isMuted.value
-        setMuted(false)
-    }
-
-    /** Close the microphone again, restoring whatever state the hold found. */
-    fun endWhisperHold() {
-        val restore = muteBeforeWhisperHold ?: return
-        muteBeforeWhisperHold = null
-        setMuted(restore)
+    internal fun routeVoice(targets: WhisperVoiceTargets, whisper: Boolean, done: (Boolean) -> Unit) {
+        val id = transmit.switch()
+        syncMute()
+        tsClient.routeVoice(targets) { success ->
+            if (transmit.complete(id, whisper, success)) {
+                syncMute()
+                if (!success) android.widget.Toast.makeText(
+                    context, dev.tsdroid.han.R.string.voice_route_failed, android.widget.Toast.LENGTH_LONG
+                ).show()
+                done(success)
+            }
+        }
     }
 
     fun setOutputMuted(muted: Boolean) {
         _isOutputMuted.value = muted
         // When output is muted, clear all queued audio so nothing plays
         if (muted) {
-            for ((_, queue) in userQueues) {
-                synchronized(queue) { queue.clear() }
-            }
+            userQueues.values.forEach { it.clear() }
+            playbackWake.offer(true)
         }
     }
 
@@ -1073,30 +1103,18 @@ class AudioBridge(
         setOutputMuted(!_isOutputMuted.value)
     }
 
-    fun release() {
+    suspend fun release() {
         stopCapture()
-        playbackJob?.cancel()
-        playbackJob = null
         playbackScope.cancel()
-        audioTrack?.stop()
-        audioTrack?.release()
-        audioTrack = null
-        noiseSuppressor?.release()
-        noiseSuppressor = null
-        acousticEchoCanceler?.release()
-        acousticEchoCanceler = null
-        encoder?.close()
-        encoder = null
-        // Close per-user decoders
-        for (decoder in userDecoders.values) {
-            try { decoder.close() } catch (_: Exception) {}
-        }
-        userDecoders.clear()
+        playbackWake.offer(true)
+        runCatching { audioTrack?.stop() }
+        // A codec must outlive the last JNI call made by either audio loop.
+        playbackScope.coroutineContext.job.join()
+        captureScope.coroutineContext.job.cancelAndJoin()
         userQueues.clear()
     }
 
-    private fun shortsToBytes(shorts: ShortArray): ByteArray {
-        val bytes = ByteArray(shorts.size * 2)
+    private fun shortsToBytes(shorts: ShortArray, bytes: ByteArray): ByteArray {
         for (i in shorts.indices) {
             bytes[i * 2] = (shorts[i].toInt() and 0xFF).toByte()
             bytes[i * 2 + 1] = (shorts[i].toInt() shr 8 and 0xFF).toByte()
@@ -1110,9 +1128,7 @@ class AudioBridge(
             out[i] = ((bytes[i * 2].toInt() and 0xFF) or
                     (bytes[i * 2 + 1].toInt() shl 8)).toShort()
         }
-        // `out` is reused across frames and across users. The mixer sums every sample of
-        // the buffer, so a short decode would otherwise fold the previous frame's (or the
-        // previous speaker's) tail into this one. Zero whatever the decoder did not fill.
+        // A short decode must not replay the tail of the previous frame.
         Arrays.fill(out, count, out.size, 0.toShort())
     }
 }

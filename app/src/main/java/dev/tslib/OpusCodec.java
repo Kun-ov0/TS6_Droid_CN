@@ -13,6 +13,10 @@ package dev.tslib;
  * }</pre>
  */
 public class OpusCodec implements AutoCloseable {
+    static {
+        System.loadLibrary("tslib_jni");
+    }
+
     private long nativePtr;
 
     /**
@@ -64,6 +68,12 @@ public class OpusCodec implements AutoCloseable {
         // changed from the previous build, so passing two arguments would hand
         // the native side a garbage flag.
         return nativeDecode(nativePtr, data, false);
+    }
+
+    /** Request the preceding frame from the next packet. Opus uses PLC if no FEC is present. */
+    public byte[] decodePrevious(byte[] nextPacket) {
+        checkNotClosed();
+        return nativeDecode(nativePtr, nextPacket, true);
     }
 
     /**

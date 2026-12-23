@@ -13,6 +13,7 @@ import dev.tslib.ServerGroup
 import dev.tslib.ServerInfo
 import dev.tslib.User
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,6 +99,10 @@ class TsClient {
     var serverAddress: String? = null
         private set
 
+    @Volatile
+    internal var connectedEndpoint: ServerEndpoint? = null
+        private set
+
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 64)
     val events: SharedFlow<Event> = _events.asSharedFlow()
 
@@ -150,11 +155,6 @@ class TsClient {
     // re-attached to every freshly created native client.
     private var pendingAudioSink: AudioSink? = null
 
-    // Whisper (密聊) routing to push into every freshly created native client.
-    // A reconnect builds a new native client whose target set starts empty, but
-    // the UID/channel-keyed target list is still on screen, so it is re-applied.
-    private var whisperTargetsProvider: (() -> WhisperVoiceTargets)? = null
-
     // Status (在线 / 离开 / 勿扰) the user picked, re-applied to every freshly
     // created native client: a reconnect starts online and would otherwise drop
     // a status the user still sees on screen.
@@ -175,6 +175,11 @@ class TsClient {
     // Time of the last `clientupdate` we actually sent (status or mute). Both
     // share the server's per-client command budget.
     private var lastClientUpdateAt = 0L
+
+
+    private val _channelsNeedingPassword = MutableStateFlow<Set<Long>>(emptySet())
+    private val _passwordRequiredFor = MutableStateFlow<Long?>(null)
+    private val passwordGate = ChannelPasswordGate()
 
     val isConnected: Boolean
         get() = _state.value == ConnectionState.CONNECTED
@@ -197,6 +202,7 @@ class TsClient {
                 delay(if (hadExistingClient) RECONNECT_AFTER_DISCONNECT_DELAY_MS else INITIAL_CONNECT_SETTLE_MS)
 
                 _state.value = ConnectionState.CONNECTING
+                val endpoint = ServerAddressResolver.resolve(address)
 
                 var lastFailure: Throwable? = null
                 for (attempt in 0 until MAX_NICKNAME_COLLISION_ATTEMPTS) {
@@ -211,7 +217,7 @@ class TsClient {
                             if (e is CancellationException) throw e
                             Log.w(TAG, "Failed to update identity nickname before connect", e)
                         }
-                        val c = Client(address, identity, candidateNickname, password, channel)
+                        val c = Client(endpoint.address, identity, candidateNickname, password, channel)
                         pendingClient = c
                         c.waitConnected()
                         pendingClientConnected = true
@@ -237,6 +243,7 @@ class TsClient {
                         client = c
                         pendingClient = null
                         serverAddress = address
+                        connectedEndpoint = endpoint
                         // A brand-new native client starts with no audio sink, and
                         // this is the only point where it is guaranteed to exist.
                         // Without the sink the new libtslib_jni delivers no voice
@@ -251,22 +258,6 @@ class TsClient {
                             }
                         }
                         _state.value = ConnectionState.CONNECTED
-                        // A reconnected native client has an empty whisper target
-                        // set even though the密聊 targets (UID/channel keyed) are
-                        // still displayed — re-apply them before any audio flows.
-                        whisperTargetsProvider?.let { provider ->
-                            try {
-                                val targets = provider()
-                                c.setWhisperTargets(targets.clients, targets.channels, targets.groups)
-                                if (targets.clients.isNotEmpty() || targets.channels.isNotEmpty() ||
-                                    targets.groups.isNotEmpty()
-                                ) {
-                                    Log.i(TAG, "Whisper targets re-applied after connect")
-                                }
-                            } catch (e: Throwable) {
-                                Log.w(TAG, "Whisper target re-apply failed", e)
-                            }
-                        }
                         refreshState()
                         // The status is per connection as far as the server is
                         // concerned: a new native client logs in online, so the
@@ -316,7 +307,7 @@ class TsClient {
                 throw Exception(lastFailure.userMessage() ?: "Server rejected the connection", lastFailure)
             } catch (e: Throwable) {
                 closeAfterNativeFailure()
-                if (e is CancellationException) throw e
+                if (e is CancellationException || e is ServerAliasException) throw e
 
                 Log.e("TS6_CRASH_PREVENTION", "Connection failed; native client cleaned up", e)
                 throw Exception("Connection failed: ${e.message ?: "Server busy or rejected"}", e)
@@ -446,6 +437,13 @@ class TsClient {
                 fileListCallbacks.remove("$channelId:$path")?.complete(entries)
             }
             "command_error" -> {
+                if (event.isChannelFull()) {
+                    // The service reports this even in the overlay. Do not open
+                    // a password prompt or roll back an unrelated chat message.
+                    passwordGate.movingTo(null, 0L)
+                    _passwordRequiredFor.value = null
+                    return
+                }
                 val message = event.data["message"] as? String ?: return
                 Log.w(TAG, "Command error: $message")
                 _commandErrors.tryEmit(message)
@@ -455,6 +453,10 @@ class TsClient {
                 if (message.contains("flood", ignoreCase = true)) {
                     scheduleFloodRetry()
                 }
+            }
+            "channel_password_required" -> {
+                val channelId = (event.data["channel_id"] as? Number)?.toLong() ?: return
+                passwordGate.refused(channelId, SystemClock.elapsedRealtime())
             }
             "channel_permissions_updated" -> {
                 val channelId = (event.data["channel_id"] as? Number)?.toLong() ?: return
@@ -469,18 +471,29 @@ class TsClient {
     private fun refreshState() {
         val c = client ?: return
         try {
-            _channels.value = c.channels?.filterNotNull() ?: emptyList()
-            val rawUsers = c.users
-            val filteredUsers = rawUsers?.filterNotNull() ?: emptyList()
-            Log.d(TAG, "refreshState: rawUsers=${rawUsers?.size}, filtered=${filteredUsers.size}")
-            if (filteredUsers.isNotEmpty()) {
-                for (u in filteredUsers) {
-                    Log.d(TAG, "  user: ${u.nickname} id=${u.id} ch=${u.channelId}")
+            cachedClientId = c.clientId
+            val channels = c.channels?.filterNotNull().orEmpty()
+            val users = c.users?.filterNotNull().orEmpty()
+            val server = c.serverInfo
+            if (!_channels.value.sameSnapshot(channels, Channel::sameChannel)) _channels.value = channels
+            if (!_users.value.sameSnapshot(users, User::sameMember)) _users.value = users
+            if (server == null || _serverInfo.value?.sameServer(server) != true) _serverInfo.value = server
+            val current = _users.value.find { it.id == cachedClientId }?.channelId
+            val prompt = passwordGate.promptAfterRefresh(current, SystemClock.elapsedRealtime()) { id ->
+                _channels.value.find { it.id == id }?.hasPassword
+            }
+            if (_channelsNeedingPassword.value.isNotEmpty()) {
+                _channelsNeedingPassword.value = _channelsNeedingPassword.value.filterTo(mutableSetOf()) { id ->
+                    _channels.value.any { it.id == id && it.hasPassword }
                 }
             }
-            _users.value = filteredUsers
-            _serverInfo.value = c.serverInfo
-            cachedClientId = c.clientId
+            if (_passwordRequiredFor.value == current) _passwordRequiredFor.value = null
+            if (prompt != null) {
+                if (_channels.value.any { it.id == prompt && it.hasPassword }) {
+                    _channelsNeedingPassword.value = _channelsNeedingPassword.value + prompt
+                }
+                _passwordRequiredFor.value = prompt
+            }
             val st = c.state
             if (_state.value != st) _state.value = st
         } catch (e: Throwable) {
@@ -511,6 +524,7 @@ class TsClient {
     }
 
     private fun resetState() {
+        connectedEndpoint = null
         _state.value = ConnectionState.DISCONNECTED
         _channels.value = emptyList()
         _users.value = emptyList()
@@ -520,6 +534,11 @@ class TsClient {
         lastSentInputMuted = null
         pendingInputMuted = null
         lastClientUpdateAt = 0L
+        // Which channels need a password is a property of the server, not of the
+        // session, but re-learning costs one failed move at most.
+        _channelsNeedingPassword.value = emptySet()
+        passwordGate.movingTo(null, 0L)
+        _passwordRequiredFor.value = null
     }
 
     private fun closeClient(c: Client, reason: String) {
@@ -605,14 +624,6 @@ class TsClient {
         }
     }
 
-    /**
-     * Install the callback that supplies the current whisper target set, so a
-     * reconnect can push it into the new native client.
-     */
-    fun setWhisperTargetsProvider(provider: (() -> WhisperVoiceTargets)?) {
-        whisperTargetsProvider = provider
-    }
-
     fun sendChannelMessage(msg: String) {
         launchNativeCommand("sendChannelMessage") {
             this.sendChannelMessage(msg)
@@ -631,33 +642,22 @@ class TsClient {
         }
     }
 
-    /**
-     * Route outgoing voice to an explicit whisper (密聊) target set. Empty
-     * arrays restore normal channel talk. Capture keeps calling [sendAudio]
-     * unchanged — the native side wraps each packet as C2SWhisper.
-     */
-    fun setWhisperTargets(clients: IntArray, channels: LongArray, groups: LongArray) {
-        launchNativeCommand("setWhisperTargets") {
-            this.setWhisperTargets(clients, channels, groups)
+    // The native executor serializes changes with PCM sends. Capture stays gated
+    // until the main thread receives a successful completion for this exact session.
+    internal fun routeVoice(targets: WhisperVoiceTargets, complete: (Boolean) -> Unit) {
+        val session = client
+        clientCoroutineScope.launch {
+            val success = if (session == null || session !== client) false else try {
+                session.setWhisperTargets(targets.clients, targets.channels, targets.groups)
+                true
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "Voice routing failed", e)
+                false
+            }
+            withContext(kotlinx.coroutines.Dispatchers.Main) { complete(success && session === client) }
         }
     }
-
-    /**
-     * Apply a whisper target set and wait until the native client has it.
-     *
-     * Hold-to-whisper needs this ordering: routing first, microphone second.
-     * Unmuting before the native set is in place sends the first frames of the
-     * sentence to the channel, which is exactly what whispering must not do.
-     */
-    suspend fun setWhisperTargetsNow(clients: IntArray, channels: LongArray, groups: LongArray) =
-        withContext(nativeDispatcher) {
-            try {
-                client?.setWhisperTargets(clients, channels, groups)
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                Log.w(TAG, "Whisper target apply failed", e)
-            }
-        }
 
     /**
      * Re-read the server group list. The native layer asks the server on every
@@ -691,15 +691,49 @@ class TsClient {
         moveToChannel(channelId, null)
     }
 
+    /**
+     * Move to a channel, optionally carrying its password.
+     *
+     * Without a password the move is simply attempted: a client that may ignore
+     * channel passwords (admins hold `b_channel_join_ignore_password`) gets in
+     * with no prompt at all, exactly like the desktop client. If the server does
+     * refuse, the native layer reports it as `channel_password_required` for this
+     * very move — [passwordRequiredFor] then names the channel so the UI can ask
+     * for it, and the channel is remembered for the rest of the session so the
+     * next tap prompts straight away.
+     */
     fun moveToChannel(channelId: Long, password: String?) {
+        Log.i(TAG, "moveToChannel($channelId, password=${if (password == null) "none" else "***"})")
         launchNativeCommand("moveToChannel") {
+            _passwordRequiredFor.value = null
             this.moveToChannel(channelId, password)
+            passwordGate.movingTo(channelId, SystemClock.elapsedRealtime())
         }
     }
 
-    fun sendAudio(data: ByteArray, codec: Int) {
+    /** Channels that already refused a password-less move in this session. */
+    val channelsNeedingPassword: StateFlow<Set<Long>> = _channelsNeedingPassword.asStateFlow()
+
+    /** Channel the server just refused for lack of a password; UI clears it. */
+    val passwordRequiredFor: StateFlow<Long?> = _passwordRequiredFor.asStateFlow()
+
+    fun clearPasswordRequired() {
+        _passwordRequiredFor.value = null
+    }
+
+    internal fun sendAudio(
+        data: ByteArray,
+        codec: Int,
+        gate: TransmitGate,
+        frame: TransmitGate.Ticket,
+        stats: VoiceCounters,
+    ) {
+        val session = client ?: return
         launchNativeCommand("sendAudio") {
-            this.sendAudio(data, codec)
+            if (this === session && gate.accepts(frame)) {
+                sendAudio(data, codec)
+                stats.sent.incrementAndGet()
+            }
         }
     }
 
@@ -725,11 +759,12 @@ class TsClient {
             if (!force) awaitClientUpdateSlot()
             val value = pendingInputMuted ?: return@launch
             pendingInputMuted = null
-            if (value == lastSentInputMuted) return@launch
-            lastSentInputMuted = value
+            if (!force && value == lastSentInputMuted) return@launch
             lastClientUpdateAt = SystemClock.elapsedRealtime()
             try {
-                client?.setInputMuted(value)
+                val session = client ?: return@launch
+                session.setInputMuted(value)
+                lastSentInputMuted = value
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 Log.w(TAG, "setInputMuted failed", e)
@@ -867,27 +902,21 @@ class TsClient {
         val key = "$channelId:$path"
         val deferred = CompletableDeferred<List<TsFileEntry>>()
         fileListCallbacks[key] = deferred
-        val started = withContext(nativeDispatcher) {
-            try {
+        return try {
+            val started = withContext(nativeDispatcher) {
                 val c = client ?: return@withContext false
                 c.listFiles(channelId, path)
                 true
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                Log.w(TAG, "listFiles failed for $path", e)
-                false
             }
+            if (started) withTimeoutOrNull(5_000) { deferred.await() } else null
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "listFiles failed for $path", e)
+            null
+        } finally {
+            // A cancelled request must not remove its replacement for the same path.
+            fileListCallbacks.remove(key, deferred)
         }
-        if (!started) {
-            fileListCallbacks.remove(key)
-            return null
-        }
-        return withTimeoutOrNull(5_000) {
-            try { deferred.await() } catch (e: Exception) {
-                Log.w(TAG, "listFiles await failed for $path", e)
-                null
-            }
-        }.also { fileListCallbacks.remove(key) }
     }
 
     fun deleteFile(channelId: Long, name: String) {
@@ -932,6 +961,20 @@ class TsClient {
         }
     }
 
+    suspend fun uploadAvatar(uid: String, bytes: ByteArray, cache: AvatarCache): Boolean = withContext(nativeDispatcher) {
+        val session = client ?: return@withContext false
+        if (_users.value.none { it.id == cachedClientId && it.uid == uid }) return@withContext false
+        if (!uploadFile(0L, "/avatar", bytes)) return@withContext false
+        val digest = avatarDigest(bytes)
+        cache.seed(bytes, digest)
+        awaitClientUpdateSlot()
+        if (client !== session || !session.isConnected) return@withContext false
+        session.setAvatarHash(digest)
+        lastClientUpdateAt = SystemClock.elapsedRealtime()
+        refreshState()
+        true
+    }
+
     suspend fun uploadFile(channelId: Long, path: String, data: ByteArray, overwrite: Boolean = true): Boolean {
         val deferred = CompletableDeferred<Boolean>()
         val key = "$channelId:$path"
@@ -964,6 +1007,16 @@ class TsClient {
             uploadCallbacks.remove(key)
             uploadKeys.remove(path)
         } ?: false
+    }
+
+    /** Final shutdown only. Reconnects reuse the executor via disconnect(). */
+    suspend fun release() {
+        clientCoroutineScope.cancel()
+        try {
+            withContext(nativeDispatcher) { disconnectOnNativeThread() }
+        } finally {
+            nativeDispatcher.close()
+        }
     }
 
     fun disconnect() {

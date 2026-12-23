@@ -1,71 +1,71 @@
-package dev.tsdroid.ui.screen
+﻿package dev.tsdroid.ui.screen
 
 import android.app.Activity
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.Context
-import android.graphics.BitmapFactory
-import android.net.Uri
-import android.os.PowerManager
-import android.provider.Settings
+import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.NavigateNext
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LifecycleEventEffect
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.mikepenz.markdown.m3.Markdown
-import coil.compose.AsyncImage
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.tsdroid.bridge.IdentityFileStore
 import dev.tsdroid.bridge.MicMode
 import dev.tsdroid.bridge.VadGate
+import dev.tsdroid.bridge.VoiceRoute
+import dev.tsdroid.data.Appearance
 import dev.tsdroid.data.SettingsStore
+import dev.tsdroid.data.ThemeAccent
+import dev.tsdroid.data.appLanguage
+import dev.tsdroid.han.BuildConfig
 import dev.tsdroid.han.R
-import dev.tsdroid.ui.component.AnimeWallpaperState
-import dev.tsdroid.ui.component.GlassCard
+import dev.tsdroid.ui.component.AppCard
+import dev.tsdroid.ui.component.ChatPatternPicker
 import dev.tsdroid.ui.component.GlassDialog
-import dev.tsdroid.ui.component.SettingsCacheSizeHelper
-import dev.tsdroid.ui.component.WallpaperCacheManager
-import dev.tsdroid.ui.component.WallpaperExporter
-import dev.tsdroid.ui.component.rememberGlassBackdrop
+import dev.tsdroid.ui.component.LocalAppUpdates
+import dev.tsdroid.ui.icon.AppIcons
+import dev.tsdroid.ui.theme.LocalAppearance
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import kotlin.math.roundToInt
 
 @Composable
 fun SettingsPage(
+    section: Int?,
+    onSection: (Int) -> Unit,
     onNavigateToAbout: () -> Unit,
     autoReconnect: Boolean,
     onAutoReconnectChange: (Boolean) -> Unit,
@@ -73,58 +73,71 @@ fun SettingsPage(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settingsStore = remember { SettingsStore(context) }
-    val showLinkThumbnails by settingsStore.showLinkThumbnails.collectAsStateWithLifecycle(initialValue = false)
-    val autoLoadImages by settingsStore.autoLoadImages.collectAsStateWithLifecycle(initialValue = false)
-    // Stays false: v2.1.5 turned the anime background off by default.
-    val animeBackground by settingsStore.animeBackground.collectAsStateWithLifecycle(initialValue = false)
-    val noiseSuppression by settingsStore.noiseSuppression.collectAsStateWithLifecycle(initialValue = true)
-    val audioGain by settingsStore.audioGain.collectAsStateWithLifecycle(initialValue = 1.0f)
-    val micGain by settingsStore.micGain.collectAsStateWithLifecycle(initialValue = 1.0f)
-    val micMode by settingsStore.micMode.collectAsStateWithLifecycle(initialValue = MicMode.PTT)
-    val vadThreshold by settingsStore.vadThresholdDb.collectAsStateWithLifecycle(initialValue = VadGate.DEFAULT_THRESHOLD_DB)
-
     // ── 暂存的待保存值 ──
-    // 页面上的开关 / 滑块只改这里的暂存值；点击「保存设置」才写入 DataStore。
-    // remember(key) 让已保存值在后台变化（例如保存成功后 flow 回流）时自动同步暂存值。
-    var pendingAnimeBackground by remember(animeBackground) { mutableStateOf(animeBackground) }
-    var pendingAudioGain by remember(audioGain) { mutableFloatStateOf(audioGain) }
-    var pendingMicGain by remember(micGain) { mutableFloatStateOf(micGain) }
-    var pendingNoiseSuppression by remember(noiseSuppression) { mutableStateOf(noiseSuppression) }
-    var pendingMicMode by remember(micMode) { mutableStateOf(micMode) }
-    var pendingVadThreshold by remember(vadThreshold) { mutableFloatStateOf(vadThreshold) }
-    var pendingAutoReconnect by remember(autoReconnect) { mutableStateOf(autoReconnect) }
-    var pendingShowLinkThumbnails by remember(showLinkThumbnails) { mutableStateOf(showLinkThumbnails) }
-    var pendingAutoLoadImages by remember(autoLoadImages) { mutableStateOf(autoLoadImages) }
+    // 常规开关 / 滑块只改这里的暂存值，点击「保存设置」后一次性写入 DataStore。
+    // 语音路由与回声消除/降噪/AGC 等通话调试项保留即时生效（与通话诊断页共用 VoiceDeviceControls）。
+    val stagedAudioGain by settingsStore.audioGain.collectAsStateWithLifecycle(initialValue = 1.0f)
+    val stagedMicGain by settingsStore.micGain.collectAsStateWithLifecycle(initialValue = 1.0f)
+    val stagedMicMode by settingsStore.micMode.collectAsStateWithLifecycle(initialValue = MicMode.PTT)
+    val stagedVadThreshold by settingsStore.vadThresholdDb.collectAsStateWithLifecycle(initialValue = VadGate.DEFAULT_THRESHOLD_DB)
+    val stagedShowLinkThumbnails by settingsStore.showLinkThumbnails.collectAsStateWithLifecycle(initialValue = true)
+    val stagedAutoLoadImages by settingsStore.autoLoadImages.collectAsStateWithLifecycle(initialValue = true)
+    val stagedReceivedPreviews by settingsStore.receivedPreviews.collectAsStateWithLifecycle(initialValue = true)
+    val stagedKeepAlive by settingsStore.keepAlive.collectAsStateWithLifecycle(initialValue = true)
 
-    val hasUnsavedChanges = pendingAnimeBackground != animeBackground ||
-        pendingAudioGain != audioGain ||
-        pendingMicGain != micGain ||
-        pendingNoiseSuppression != noiseSuppression ||
-        pendingMicMode != micMode ||
-        pendingVadThreshold != vadThreshold ||
-        pendingAutoReconnect != autoReconnect ||
-        pendingShowLinkThumbnails != showLinkThumbnails ||
-        pendingAutoLoadImages != autoLoadImages
+    var pendingAudioGain by remember(stagedAudioGain) { mutableFloatStateOf(stagedAudioGain) }
+    var pendingMicGain by remember(stagedMicGain) { mutableFloatStateOf(stagedMicGain) }
+    var pendingMicMode by remember(stagedMicMode) { mutableStateOf(stagedMicMode) }
+    var pendingVadThreshold by remember(stagedVadThreshold) { mutableFloatStateOf(stagedVadThreshold) }
+    var pendingShowLinkThumbnails by remember(stagedShowLinkThumbnails) { mutableStateOf(stagedShowLinkThumbnails) }
+    var pendingAutoLoadImages by remember(stagedAutoLoadImages) { mutableStateOf(stagedAutoLoadImages) }
+    var pendingReceivedPreviews by remember(stagedReceivedPreviews) { mutableStateOf(stagedReceivedPreviews) }
+    var pendingKeepAlive by remember(stagedKeepAlive) { mutableStateOf(stagedKeepAlive) }
+    var pendingAutoReconnect by remember(autoReconnect) { mutableStateOf(autoReconnect) }
+
+    val hasUnsavedChanges = pendingAudioGain != stagedAudioGain ||
+        pendingMicGain != stagedMicGain ||
+        pendingMicMode != stagedMicMode ||
+        pendingVadThreshold != stagedVadThreshold ||
+        pendingShowLinkThumbnails != stagedShowLinkThumbnails ||
+        pendingAutoLoadImages != stagedAutoLoadImages ||
+        pendingReceivedPreviews != stagedReceivedPreviews ||
+        pendingKeepAlive != stagedKeepAlive ||
+        pendingAutoReconnect != autoReconnect
+
+    val saveAllSettings: () -> Unit = {
+        scope.launch {
+            settingsStore.setAudioGain(pendingAudioGain)
+            settingsStore.setMicGain(pendingMicGain)
+            settingsStore.setMicMode(pendingMicMode)
+            settingsStore.setVadThresholdDb(pendingVadThreshold)
+            settingsStore.setShowLinkThumbnails(pendingShowLinkThumbnails)
+            settingsStore.setAutoLoadImages(pendingAutoLoadImages)
+            settingsStore.setReceivedPreviews(pendingReceivedPreviews)
+            settingsStore.setKeepAlive(pendingKeepAlive)
+            onAutoReconnectChange(pendingAutoReconnect)
+            Toast.makeText(context, R.string.settings_saved, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val languageOptions = listOf(
         "zh" to stringResource(R.string.language_simplified_chinese),
         "en" to stringResource(R.string.language_english),
         "fr" to stringResource(R.string.language_french),
     )
-    val selectedLanguageTag by settingsStore.language.collectAsStateWithLifecycle(initialValue = "zh")
+    val selectedLanguageTag by appLanguage.current.collectAsStateWithLifecycle()
     val selectedLanguageLabel = languageOptions.firstOrNull { it.first == selectedLanguageTag }?.second
         ?: stringResource(R.string.language_simplified_chinese)
     var languageMenuExpanded by remember { mutableStateOf(false) }
     var pendingLanguageTag by remember { mutableStateOf<String?>(null) }
     var showLogViewer by remember { mutableStateOf(false) }
-    val activity = context as? Activity
+    val activity = LocalView.current.context as? Activity
 
     pendingLanguageTag?.let { languageTag ->
         val label = languageOptions.firstOrNull { it.first == languageTag }?.second ?: languageTag
         GlassDialog(
             onDismissRequest = { pendingLanguageTag = null },
             title = stringResource(R.string.language_change_title),
-            wallpaper = rememberGlassBackdrop(animeBackground),
             body = {
                 Text(
                     text = stringResource(R.string.language_change_message, label),
@@ -140,8 +153,12 @@ fun SettingsPage(
             confirmButton = {
                 TextButton(onClick = {
                     scope.launch {
-                        settingsStore.setLanguage(languageTag)
-                        activity?.recreate()
+                        try {
+                            settingsStore.setLanguage(languageTag)
+                            activity?.recreate()
+                        } catch (_: java.io.IOException) {
+                            Toast.makeText(context, R.string.language_save_failed, Toast.LENGTH_SHORT).show()
+                        }
                     }
                     pendingLanguageTag = null
                 }) {
@@ -158,7 +175,8 @@ fun SettingsPage(
     // ── 身份导出/导入 ──
     val identityStore = remember { IdentityFileStore(context) }
     var identityUid by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(section) {
+        if (section != R.string.identity_section) return@LaunchedEffect
         identityUid = withContext(Dispatchers.IO) { identityStore.readUniqueId() }
     }
     val exportIdentityLauncher = rememberLauncherForActivityResult(
@@ -207,317 +225,405 @@ fun SettingsPage(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-    ) {
-        // ── 外观 ──
-        GlassCard(
-            modifier = Modifier.fillMaxWidth(),
-            wallpaper = rememberGlassBackdrop(animeBackground),
-        ) {
-            Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                SettingsSectionTitle(stringResource(R.string.section_appearance))
-
-                // 动漫背景
-                SettingsSwitchRow(
-                    label = stringResource(R.string.anime_background),
-                    checked = pendingAnimeBackground,
-                    onCheckedChange = { pendingAnimeBackground = it },
-                )
-
-                if (pendingAnimeBackground) {
-                    // 自定义背景
-                    CustomBackgroundSection(context, rememberGlassBackdrop(animeBackground))
-
-                    // 壁纸缓存
-                    WallpaperCacheSection(context, rememberGlassBackdrop(animeBackground))
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        // ── 音频 ──
-        GlassCard(
-            modifier = Modifier.fillMaxWidth(),
-            wallpaper = rememberGlassBackdrop(animeBackground),
-        ) {
-            Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                SettingsSectionTitle(stringResource(R.string.section_audio))
-
-                // 扬声器音量增益（0% = 静音）
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Text(
-                        text = "${stringResource(R.string.audio_gain)} : ${stringResource(R.string.gain_percent, (pendingAudioGain * 100).roundToInt())}",
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Slider(
-                        value = pendingAudioGain,
-                        onValueChange = { pendingAudioGain = it },
-                        valueRange = 0.0f..8.0f,
-                        steps = 31,
-                    )
-                }
-
-                // 麦克风增益（0% = 关麦；超过 100% 由软限幅防破音）
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Text(
-                        text = "${stringResource(R.string.mic_gain)} : ${stringResource(R.string.gain_percent, (pendingMicGain * 100).roundToInt())}",
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Slider(
-                        value = pendingMicGain,
-                        onValueChange = { pendingMicGain = it },
-                        valueRange = 0.0f..4.0f,
-                        steps = 15,
-                    )
-                }
-
-                // 麦克风降噪
-                SettingsSwitchRow(
-                    label = stringResource(R.string.noise_suppression),
-                    checked = pendingNoiseSuppression,
-                    onCheckedChange = { pendingNoiseSuppression = it },
-                )
-
-                // ── 麦克风模式：按住说话 / 语音激活 / 开放麦克风 ──
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Text(
-                        text = stringResource(R.string.mic_mode),
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilterChip(
-                            selected = pendingMicMode == MicMode.PTT,
-                            onClick = { pendingMicMode = MicMode.PTT },
-                            label = { Text(stringResource(R.string.push_to_talk)) },
-                        )
-                        FilterChip(
-                            selected = pendingMicMode == MicMode.VAD,
-                            onClick = { pendingMicMode = MicMode.VAD },
-                            label = { Text(stringResource(R.string.mic_mode_vad)) },
-                        )
-                        FilterChip(
-                            selected = pendingMicMode == MicMode.OPEN,
-                            onClick = { pendingMicMode = MicMode.OPEN },
-                            label = { Text(stringResource(R.string.mic_mode_open)) },
-                        )
+    val prefs = LocalAppearance.current
+    val update: (Appearance) -> Unit = { value -> scope.launch { settingsStore.setAppearance(value) } }
+    val scrollStates = rememberSaveableStateHolder()
+    AnimatedContent(
+        targetState = section ?: 0,
+        transitionSpec = {
+            val forward = targetState != 0
+            if (prefs.reducedMotion) EnterTransition.None togetherWith ExitTransition.None
+            else pageEnter(forward) togetherWith pageExit(forward)
+        },
+        label = "settingsSection",
+    ) { page ->
+        scrollStates.SaveableStateProvider(page) {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 15.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (page) {
+                    R.string.app_theme -> {
+                        AppCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                                Text(stringResource(R.string.theme_mode), style = MaterialTheme.typography.labelLarge)
+                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    listOf(R.string.theme_system, R.string.theme_light, R.string.theme_dark).forEachIndexed { i, label ->
+                                        FilterChip(selected = prefs.mode == i, onClick = { update(prefs.copy(mode = i)) },
+                                            label = { Text(stringResource(label)) })
+                                    }
+                                }
+                                Text(stringResource(R.string.theme_accent), style = MaterialTheme.typography.labelLarge)
+                                AccentPicker(prefs.accent) { update(prefs.copy(accent = it)) }
+                                PreferenceSlider(R.string.theme_radius, prefs.radius, 12..30, " dp") {
+                                    update(prefs.copy(radius = it))
+                                }
+                            }
+                        }
+                        AppCard(Modifier.fillMaxWidth()) {
+                            ChatPatternPicker(prefs.chatPattern) { update(prefs.copy(chatPattern = it)) }
+                        }
+                        AppCard(Modifier.fillMaxWidth()) {
+                            Column {
+                                SettingsSwitchRow(stringResource(R.string.theme_gradient), prefs.gradient) {
+                                    update(prefs.copy(gradient = it))
+                                }
+                                SettingsSwitchRow(stringResource(R.string.theme_water), prefs.liquid) {
+                                    update(prefs.copy(liquid = it))
+                                }
+                                SettingsSwitchRow(stringResource(R.string.theme_motion), prefs.reducedMotion) {
+                                    update(prefs.copy(reducedMotion = it))
+                                }
+                            }
+                        }
                     }
-                    if (pendingMicMode == MicMode.VAD) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = stringResource(R.string.vad_threshold, pendingVadThreshold.roundToInt()),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Slider(
-                            value = pendingVadThreshold,
-                            onValueChange = { pendingVadThreshold = it },
-                            valueRange = -70f..-15f,
-                            steps = 54,
-                        )
-                        Text(
-                            text = stringResource(R.string.vad_threshold_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        // ── 身份 ──
-        // Same frosted surface as the other groups: this card arrived with the
-        // identity export/import feature and was still a plain Material Card,
-        // which is the one place the settings page did not match.
-        GlassCard(
-            modifier = Modifier.fillMaxWidth(),
-            wallpaper = rememberGlassBackdrop(animeBackground),
-        ) {
-            Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                SettingsSectionTitle(stringResource(R.string.identity_section))
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Text(
-                        text = identityUid?.let { stringResource(R.string.identity_uid, it) }
-                            ?: stringResource(R.string.identity_uid_none),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OutlinedButton(
-                            onClick = { exportIdentityLauncher.launch("ts6droid_identity.ini") },
-                            enabled = identityUid != null,
+                    R.string.section_audio -> {
+                        // ── 音频 ──
+                        AppCard(
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(stringResource(R.string.identity_export))
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                SettingsSectionTitle(stringResource(R.string.section_audio))
+                                VoiceDeviceControls(settingsStore)
+
+                                // 扬声器音量增益（0% = 静音）
+                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                    Text(
+                                        text = "${stringResource(R.string.audio_gain)} : ${stringResource(R.string.gain_percent, (pendingAudioGain * 100).roundToInt())}",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Slider(
+                                        value = pendingAudioGain,
+                                        onValueChange = { pendingAudioGain = it },
+                                        valueRange = 0.0f..8.0f,
+                                        steps = 31,
+                                    )
+                                }
+
+                                // 麦克风增益（0% = 关麦；超过 100% 由软限幅防破音）
+                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                    Text(
+                                        text = "${stringResource(R.string.mic_gain)} : ${stringResource(R.string.gain_percent, (pendingMicGain * 100).roundToInt())}",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Slider(
+                                        value = pendingMicGain,
+                                        onValueChange = { pendingMicGain = it },
+                                        valueRange = 0.0f..4.0f,
+                                        steps = 15,
+                                    )
+                                }
+
+                                // ── 麦克风模式：按住说话 / 语音激活 / 开放麦克风 ──
+                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                    Text(
+                                        text = stringResource(R.string.mic_mode),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        FilterChip(
+                                            selected = pendingMicMode == MicMode.PTT,
+                                            onClick = { pendingMicMode = MicMode.PTT },
+                                            label = { Text(stringResource(R.string.push_to_talk)) },
+                                        )
+                                        FilterChip(
+                                            selected = pendingMicMode == MicMode.VAD,
+                                            onClick = { pendingMicMode = MicMode.VAD },
+                                            label = { Text(stringResource(R.string.mic_mode_vad)) },
+                                        )
+                                        FilterChip(
+                                            selected = pendingMicMode == MicMode.OPEN,
+                                            onClick = { pendingMicMode = MicMode.OPEN },
+                                            label = { Text(stringResource(R.string.mic_mode_open)) },
+                                        )
+                                    }
+                                    if (pendingMicMode == MicMode.VAD) {
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.vad_threshold, pendingVadThreshold.roundToInt()),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                        Slider(
+                                            value = pendingVadThreshold,
+                                            onValueChange = { pendingVadThreshold = it },
+                                            valueRange = -70f..-15f,
+                                            steps = 54,
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.vad_threshold_hint),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
                         }
-                        OutlinedButton(onClick = { importIdentityLauncher.launch(arrayOf("*/*")) }) {
-                            Text(stringResource(R.string.identity_import))
+                        Button(
+                            onClick = saveAllSettings,
+                            enabled = hasUnsavedChanges,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.save_settings))
+                        }
+
+                    }
+                    R.string.identity_section -> {
+                        AppCard(
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                SettingsSectionTitle(stringResource(R.string.identity_section))
+                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                    Text(
+                                        text = identityUid?.let { stringResource(R.string.identity_uid, it) }
+                                            ?: stringResource(R.string.identity_uid_none),
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        OutlinedButton(
+                                            onClick = { exportIdentityLauncher.launch("ts6droid_identity.ini") },
+                                            enabled = identityUid != null,
+                                        ) {
+                                            Text(stringResource(R.string.identity_export))
+                                        }
+                                        OutlinedButton(onClick = { importIdentityLauncher.launch(arrayOf("*/*")) }) {
+                                            Text(stringResource(R.string.identity_import))
+                                        }
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = stringResource(R.string.identity_warning),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(R.string.identity_warning),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
+                    R.string.section_chat -> {
+                        // ── 聊天 ──
+                        AppCard(
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                SettingsSectionTitle(stringResource(R.string.section_chat))
 
-        Spacer(Modifier.height(12.dp))
+                                SettingsSwitchRow(
+                                    label = stringResource(R.string.show_link_thumbnails),
+                                    checked = pendingShowLinkThumbnails,
+                                    onCheckedChange = { pendingShowLinkThumbnails = it },
+                                )
+                                SettingsSwitchRow(
+                                    label = stringResource(R.string.auto_load_images),
+                                    checked = pendingAutoLoadImages,
+                                    onCheckedChange = { pendingAutoLoadImages = it },
+                                )
+                                SettingsSwitchRow(
+                                    label = stringResource(R.string.received_previews),
+                                    checked = pendingReceivedPreviews,
+                                    onCheckedChange = { pendingReceivedPreviews = it },
+                                )
+                                Text(stringResource(R.string.preview_privacy), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Button(
+                            onClick = saveAllSettings,
+                            enabled = hasUnsavedChanges,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.save_settings))
+                        }
 
-        // ── 聊天 ──
-        GlassCard(
-            modifier = Modifier.fillMaxWidth(),
-            wallpaper = rememberGlassBackdrop(animeBackground),
-        ) {
-            Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                SettingsSectionTitle(stringResource(R.string.section_chat))
+                    }
+                    R.string.section_more -> {
+                        // ── 更多 ──
+                        AppCard(
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                SettingsSectionTitle(stringResource(R.string.section_more))
 
-                SettingsSwitchRow(
-                    label = stringResource(R.string.auto_reconnect),
-                    checked = pendingAutoReconnect,
-                    onCheckedChange = { pendingAutoReconnect = it },
-                )
-                SettingsSwitchRow(
-                    label = stringResource(R.string.show_link_thumbnails),
-                    checked = pendingShowLinkThumbnails,
-                    onCheckedChange = { pendingShowLinkThumbnails = it },
-                )
-                SettingsSwitchRow(
-                    label = stringResource(R.string.auto_load_images),
-                    checked = pendingAutoLoadImages,
-                    onCheckedChange = { pendingAutoLoadImages = it },
-                )
-            }
-        }
+                                // 在卡片内展开三个语言选项。
+                                SettingsClickableRow(
+                                    label = stringResource(R.string.app_language),
+                                    onClick = { languageMenuExpanded = !languageMenuExpanded },
+                                    trailing = {
+                                        Text(
+                                            text = selectedLanguageLabel,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = LocalContentColor.current.copy(alpha = 0.72f),
+                                        )
+                                    },
+                                )
+                                if (languageMenuExpanded) {
+                                    languageOptions.forEach { (tag, label) ->
+                                        LanguageOptionRow(
+                                            label = label,
+                                            selected = tag == selectedLanguageTag,
+                                            onClick = {
+                                                languageMenuExpanded = false
+                                                if (tag != selectedLanguageTag) pendingLanguageTag = tag
+                                            },
+                                        )
+                                    }
+                                }
 
-        Spacer(Modifier.height(12.dp))
+                                // 检查更新
+                                UpdateCheckRow()
 
-        // ── 更多 ──
-        GlassCard(
-            modifier = Modifier.fillMaxWidth(),
-            wallpaper = rememberGlassBackdrop(animeBackground),
-        ) {
-            Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                SettingsSectionTitle(stringResource(R.string.section_more))
+                                // 诊断日志 — reads this process's own logcat, so it also covers
+                                // the native tslib output; the viewer handles refresh itself.
+                                SettingsClickableRow(
+                                    label = stringResource(R.string.diag_log_title),
+                                    subtitle = stringResource(R.string.diag_log_hint),
+                                    onClick = { showLogViewer = true },
+                                )
 
-                // 语言切换：就地展开选项，而不是弹 DropdownMenu —— 下拉菜单是独立窗口，背后没有
-                // 壁纸可模糊；三个固定选项铺开在卡片上也更好点。
-                SettingsClickableRow(
-                    label = stringResource(R.string.language_change_title),
-                    onClick = { languageMenuExpanded = !languageMenuExpanded },
-                    trailing = {
-                        Text(
-                            text = selectedLanguageLabel,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = LocalContentColor.current.copy(alpha = 0.72f),
-                        )
-                    },
-                )
-                if (languageMenuExpanded) {
-                    languageOptions.forEach { (tag, label) ->
-                        LanguageOptionRow(
-                            label = label,
-                            selected = tag == selectedLanguageTag,
-                            onClick = {
-                                languageMenuExpanded = false
-                                pendingLanguageTag = tag
-                            },
-                        )
+                                // 关于软件 — last row of the page, where a footer item belongs.
+                                SettingsClickableRow(
+                                    label = stringResource(R.string.about_software),
+                                    onClick = onNavigateToAbout,
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        AppCard(Modifier.fillMaxWidth()) {
+                            Column {
+                                SectionLink(AppIcons.Palette, R.string.app_theme, onSection)
+                            }
+                        }
+                        AppCard(Modifier.fillMaxWidth()) {
+                            Column {
+                                SectionLink(AppIcons.MicOn, R.string.section_audio, onSection)
+                                SectionLink(AppIcons.Sms, R.string.section_chat, onSection)
+                                SettingsSwitchRow(
+                                    label = stringResource(R.string.auto_reconnect),
+                                    checked = pendingAutoReconnect,
+                                    onCheckedChange = { pendingAutoReconnect = it },
+                                )
+                                SettingsSwitchRow(
+                                    label = stringResource(R.string.keep_alive_switch),
+                                    checked = pendingKeepAlive,
+                                    onCheckedChange = { pendingKeepAlive = it },
+                                )
+                            }
+                        }
+                        AppCard(Modifier.fillMaxWidth()) {
+                            Column {
+                                SectionLink(AppIcons.Identity, R.string.identity_section, onSection)
+                                SectionLink(AppIcons.Tune, R.string.section_more, onSection)
+                            }
+                        }
+                        Button(
+                            onClick = saveAllSettings,
+                            enabled = hasUnsavedChanges,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.save_settings))
+                        }
+
+                        val version = BuildConfig.VERSION_NAME
+                        Text("TS6 Droid v$version", Modifier.align(Alignment.CenterHorizontally),
+                            style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(86.dp).navigationBarsPadding())
                     }
                 }
-
-                // 检查更新
-                UpdateCheckRow(context, rememberGlassBackdrop(animeBackground))
-
-                // 后台运行：电池优化白名单（避免系统限制后台录音与网络）
-                BatteryOptimizationRow(context)
-
-                // 应用详情（自启动 / 后台运行，国产 ROM 专用开关）
-                SettingsClickableRow(
-                    label = stringResource(R.string.app_details_settings),
-                    subtitle = stringResource(R.string.app_details_settings_desc),
-                    onClick = { openAppDetailsSettings(context) },
-                )
-
-                // 诊断日志 — reads this process's own logcat, so it also covers
-                // the native tslib output; the viewer handles refresh itself.
-                SettingsClickableRow(
-                    label = stringResource(R.string.diag_log_title),
-                    subtitle = stringResource(R.string.diag_log_hint),
-                    onClick = { showLogViewer = true },
-                )
-
-                // 关于软件 — last row of the page, where a footer item belongs.
-                SettingsClickableRow(
-                    label = stringResource(R.string.about_software),
-                    onClick = onNavigateToAbout,
-                )
             }
         }
-
-        Spacer(Modifier.height(16.dp))
-
-        // ── 保存设置 ──
-        // 上面的开关 / 滑块只改暂存值，这里一次性写入；没有改动时按钮置灰。
-        Button(
-            onClick = {
-                scope.launch {
-                    settingsStore.setAnimeBackground(pendingAnimeBackground)
-                    settingsStore.setAudioGain(pendingAudioGain)
-                    settingsStore.setMicGain(pendingMicGain)
-                    settingsStore.setNoiseSuppression(pendingNoiseSuppression)
-                    settingsStore.setMicMode(pendingMicMode)
-                    settingsStore.setVadThresholdDb(pendingVadThreshold)
-                    settingsStore.setShowLinkThumbnails(pendingShowLinkThumbnails)
-                    settingsStore.setAutoLoadImages(pendingAutoLoadImages)
-                    onAutoReconnectChange(pendingAutoReconnect)
-                    Toast.makeText(context, R.string.settings_saved, Toast.LENGTH_SHORT).show()
-                }
-            },
-            enabled = hasUnsavedChanges,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(stringResource(R.string.save_settings))
-        }
-
-        Spacer(Modifier.height(32.dp))
-
-        // 版本号
-        val versionName = try {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
-        } catch (_: Exception) { "" }
-        Text(
-            text = "TS6 Droid v$versionName",
-            style = MaterialTheme.typography.bodySmall,
-            color = LocalContentColor.current.copy(alpha = 0.72f),
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-        )
     }
 }
 
+@Composable
+private fun SectionLink(icon: ImageVector, label: Int, open: (Int) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { open(label) }.heightIn(min = 58.dp).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(Modifier.size(36.dp).background(MaterialTheme.colorScheme.primaryContainer,
+            androidx.compose.foundation.shape.RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        }
+        Text(stringResource(label), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Icon(Icons.AutoMirrored.Filled.NavigateNext, null, Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun PreferenceSlider(label: Int, current: Int, range: IntRange, suffix: String, commit: (Int) -> Unit) {
+    var value by remember(current) { mutableFloatStateOf(current.toFloat()) }
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        Text(stringResource(label), Modifier.weight(1f))
+        Text("${value.roundToInt()}$suffix", color = MaterialTheme.colorScheme.primary)
+    }
+    Slider(value, onValueChange = { value = it }, onValueChangeFinished = { commit(value.roundToInt()) },
+        valueRange = range.first.toFloat()..range.last.toFloat())
+}
+
 // ── 可复用组件 ──
+
+internal val VoiceRoute.label: Int get() = when (this) {
+    VoiceRoute.AUTO -> R.string.route_auto
+    VoiceRoute.SPEAKER -> R.string.route_speaker
+    VoiceRoute.EARPIECE -> R.string.route_ear
+    VoiceRoute.WIRED -> R.string.route_wired
+    VoiceRoute.BLUETOOTH -> R.string.route_bt
+}
+
+@Composable
+internal fun VoiceDeviceControls(settings: SettingsStore) {
+    val scope = rememberCoroutineScope()
+    val selected by settings.voiceRoute.collectAsStateWithLifecycle(initialValue = VoiceRoute.AUTO)
+    val echo by settings.echoCancellation.collectAsStateWithLifecycle(initialValue = true)
+    val noise by settings.noiseSuppression.collectAsStateWithLifecycle(initialValue = true)
+    val boost by settings.speechBoost.collectAsStateWithLifecycle(initialValue = false)
+    val agc by settings.automaticGain.collectAsStateWithLifecycle(initialValue = false)
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        SettingsClickableRow(
+            stringResource(R.string.route_title), stringResource(selected.label),
+            onClick = { expanded = true },
+        )
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            VoiceRoute.entries.forEach { route ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(route.label)) },
+                    leadingIcon = { RadioButton(selected == route, onClick = null) },
+                    onClick = {
+                        expanded = false
+                        scope.launch { settings.setVoiceRoute(route) }
+                    },
+                )
+            }
+        }
+    }
+    Text(stringResource(R.string.route_hint), Modifier.padding(horizontal = 16.dp),
+        style = MaterialTheme.typography.bodySmall)
+    SettingsSwitchRow(stringResource(R.string.voice_aec), echo) { scope.launch { settings.setEchoCancellation(it) } }
+    SettingsSwitchRow(stringResource(R.string.noise_suppression), noise) { scope.launch { settings.setNoiseSuppression(it) } }
+    SettingsSwitchRow(stringResource(R.string.voice_agc), agc) { scope.launch { settings.setAutomaticGain(it) } }
+    Text(stringResource(R.string.voice_fx_hint), Modifier.padding(horizontal = 16.dp),
+        style = MaterialTheme.typography.bodySmall)
+    SettingsSwitchRow(stringResource(R.string.voice_boost), boost) { scope.launch { settings.setSpeechBoost(it) } }
+    Text(stringResource(R.string.voice_boost_tip), Modifier.padding(horizontal = 16.dp),
+        style = MaterialTheme.typography.bodySmall)
+}
 
 @Composable
 private fun SettingsSectionTitle(text: String) {
     Text(
         text = text,
         style = MaterialTheme.typography.labelLarge,
-        // Derive from the glass backdrop instead of assuming a light surface: `primary` on a
-        // light wallpaper washed the section labels out until they were barely readable.
         color = LocalContentColor.current.copy(alpha = 0.75f),
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
     )
@@ -578,12 +684,49 @@ private fun SettingsClickableRow(
     }
 }
 
-/**
- * One language choice, unfolded under the "语言切换" row.
- *
- * Drawn as part of the card so it is frosted like everything else on it — a `DropdownMenu` would be
- * a window of its own, with no wallpaper behind it to blur.
- */
+
+@Composable
+private fun AccentPicker(selected: ThemeAccent, onSelect: (ThemeAccent) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth().selectableGroup()) {
+        val minWidth = 72.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val capacity = (maxWidth / minWidth).toInt().coerceAtLeast(1)
+        val columns = if (capacity >= ThemeAccent.entries.size) ThemeAccent.entries.size else minOf(4, capacity)
+        val cellWidth = maxWidth / columns
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            ThemeAccent.entries.chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                    row.forEach { accent ->
+                        val active = selected == accent
+                        Column(
+                            Modifier.width(cellWidth)
+                                .clip(MaterialTheme.shapes.medium)
+                                .selectable(active, role = Role.RadioButton) { onSelect(accent) }
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                Modifier.size(34.dp).background(Color(accent.light), CircleShape)
+                                    .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .22f), CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (active) Icon(AppIcons.Confirm, null, Modifier.size(20.dp), tint = Color.White)
+                            }
+                            Text(
+                                text = stringResource(accent.label),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun LanguageOptionRow(
     label: String,
@@ -608,7 +751,7 @@ private fun LanguageOptionRow(
         )
         if (selected) {
             Icon(
-                imageVector = Icons.Default.Check,
+                imageVector = AppIcons.Confirm,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(18.dp),
@@ -617,478 +760,27 @@ private fun LanguageOptionRow(
     }
 }
 
-// ── 后台运行相关（电池优化 / 应用详情） ──
-
-private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
-    val manager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
-    return try {
-        manager.isIgnoringBatteryOptimizations(context.packageName)
-    } catch (_: Throwable) {
-        false
-    }
-}
-
-private fun requestIgnoreBatteryOptimizations(context: Context) {
-    val direct = Intent(
-        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-        Uri.parse("package:${context.packageName}"),
-    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    val opened = try {
-        context.startActivity(direct)
-        true
-    } catch (_: Throwable) {
-        false
-    }
-    if (!opened) {
-        // Some ROMs refuse the direct dialog; fall back to the exemption list.
-        try {
-            context.startActivity(
-                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        } catch (_: Throwable) {
-        }
-    }
-}
-
-private fun openAppDetailsSettings(context: Context) {
-    try {
-        context.startActivity(
-            Intent(
-                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    } catch (_: Throwable) {
-    }
-}
-
-@Composable
-private fun BatteryOptimizationRow(context: Context) {
-    var ignoring by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            // Re-read the exemption state when the user comes back from the system page.
-            if (event == Lifecycle.Event.ON_RESUME) {
-                ignoring = isIgnoringBatteryOptimizations(context)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    // The state is on the subtitle; the row itself keeps the same trailing chevron as every other
-    // navigable row, instead of a second label competing with it.
-    SettingsClickableRow(
-        label = stringResource(R.string.battery_optimization),
-        subtitle = stringResource(
-            if (ignoring) R.string.battery_optimization_allowed
-            else R.string.battery_optimization_desc
-        ),
-        onClick = { requestIgnoreBatteryOptimizations(context) },
-    )
-}
-
-// ── 自定义背景区 ──
-
-@Composable
-private fun CustomBackgroundSection(context: Context, wallpaper: ImageBitmap?) {
-    val scope = rememberCoroutineScope()
-    var showCropScreen by remember { mutableStateOf(false) }
-    var cropBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    var hasCustom by remember { mutableStateOf(dev.tsdroid.background.CustomBackgroundManager.hasCustomBackground(context)) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-
-    val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        uri?.let {
-            try {
-                val inputStream = context.contentResolver.openInputStream(it)
-                val bitmap = BitmapFactory.decodeStream(inputStream)
-                inputStream?.close()
-                if (bitmap != null) {
-                    cropBitmap = bitmap
-                    showCropScreen = true
-                }
-            } catch (_: Exception) {
-                Toast.makeText(context, context.getString(R.string.custom_bg_load_error), Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    if (showCropScreen && cropBitmap != null) {
-        Dialog(
-            onDismissRequest = {
-                cropBitmap?.recycle()
-                cropBitmap = null
-                showCropScreen = false
-            },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            dev.tsdroid.background.CropScreen(
-                bitmap = cropBitmap!!,
-                onConfirm = { left, top, right, bottom ->
-                    val success = dev.tsdroid.background.CustomBackgroundManager.cropAndSave(context, cropBitmap!!, left, top, right, bottom)
-                    if (success) {
-                        hasCustom = true
-                        // Decoding the freshly written file happens off the main thread now, so the
-                        // new background appears a frame later instead of stalling this one.
-                        scope.launch {
-                            dev.tsdroid.ui.component.AnimeWallpaperState.refreshCustomBackground(context)
-                        }
-                        Toast.makeText(context, context.getString(R.string.custom_bg_saved), Toast.LENGTH_SHORT).show()
-                    }
-                    cropBitmap?.recycle()
-                    cropBitmap = null
-                    showCropScreen = false
-                },
-                onDismiss = {
-                    cropBitmap?.recycle()
-                    cropBitmap = null
-                    showCropScreen = false
-                },
-            )
-        }
-    }
-
-    if (showDeleteConfirm) {
-        GlassDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            title = stringResource(R.string.custom_bg_delete),
-            wallpaper = wallpaper,
-            body = {
-                Text(
-                    text = stringResource(R.string.custom_bg_delete_confirm),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(top = 12.dp),
-                )
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    dev.tsdroid.background.CustomBackgroundManager.deleteBackground(context)
-                    hasCustom = false
-                    showDeleteConfirm = false
-                    // Drops the deleted image from memory too: it is no longer on disk, so the state
-                    // has to fall back to the online wallpaper instead of painting it until restart.
-                    scope.launch {
-                        dev.tsdroid.ui.component.AnimeWallpaperState.refreshCustomBackground(context)
-                    }
-                }) {
-                    Text(stringResource(R.string.confirm), color = MaterialTheme.colorScheme.error)
-                }
-            },
-        )
-    }
-
-    Text(
-        text = stringResource(R.string.custom_bg_title),
-        style = MaterialTheme.typography.titleSmall,
-        modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 2.dp),
-    )
-    Text(
-        text = if (hasCustom) stringResource(R.string.custom_bg_active) else stringResource(R.string.custom_bg_inactive),
-        style = MaterialTheme.typography.bodySmall,
-        color = if (hasCustom) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
-    )
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Button(onClick = { galleryLauncher.launch("image/*") }, modifier = Modifier.weight(1f)) {
-            Text(stringResource(R.string.custom_bg_upload))
-        }
-        if (hasCustom) {
-            OutlinedButton(onClick = { showDeleteConfirm = true }, modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.custom_bg_delete), color = MaterialTheme.colorScheme.error)
-            }
-        }
-    }
-}
-
-// ── 壁纸缓存区 ──
-
-@Composable
-private fun WallpaperCacheSection(context: Context, wallpaper: ImageBitmap?) {
-    val cacheSizeMB = remember { mutableFloatStateOf(WallpaperCacheManager.getCacheSizeMB()) }
-    val cacheCount = remember { mutableIntStateOf(WallpaperCacheManager.getCachedFilesCount()) }
-    val maxSize = remember { mutableLongStateOf(SettingsCacheSizeHelper.getMaxCacheSize(context)) }
-    var showCacheViewer by remember { mutableStateOf(false) }
-    var showClearConfirm by remember { mutableStateOf(false) }
-
-    if (showClearConfirm) {
-        GlassDialog(
-            onDismissRequest = { showClearConfirm = false },
-            title = stringResource(R.string.wallpaper_clear_cache),
-            wallpaper = wallpaper,
-            body = {
-                Text(
-                    text = stringResource(R.string.wallpaper_clear_cache_confirm),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(top = 12.dp),
-                )
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    WallpaperCacheManager.clearCache()
-                    cacheSizeMB.floatValue = 0f
-                    cacheCount.intValue = 0
-                    showClearConfirm = false
-                }) {
-                    Text(stringResource(R.string.confirm), color = MaterialTheme.colorScheme.error)
-                }
-            },
-        )
-    }
-
-    if (showCacheViewer) {
-        val cachedFiles = remember { mutableStateListOf(*WallpaperCacheManager.getCachedFiles().toTypedArray()) }
-        val scope = rememberCoroutineScope()
-
-        // Exports report through a toast: the copy itself is silent, and a failure (no space left)
-        // would otherwise look exactly like a tap that did nothing.
-        fun export(files: List<File>) {
-            if (files.isEmpty()) return
-            scope.launch {
-                val saved = WallpaperExporter.export(context, files)
-                val message = if (saved > 0) {
-                    context.getString(R.string.wallpaper_export_done, saved)
-                } else {
-                    context.getString(R.string.wallpaper_export_failed)
-                }
-                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        GlassDialog(
-            onDismissRequest = { showCacheViewer = false },
-            title = "${stringResource(R.string.wallpaper_view_cache)} (${cachedFiles.size})",
-            wallpaper = wallpaper,
-            body = {
-                if (cachedFiles.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.wallpaper_cache_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(top = 12.dp),
-                    )
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(3),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        // A grid needs a bounded height inside the dialog's column.
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp)
-                            .heightIn(max = 360.dp),
-                    ) {
-                        items(cachedFiles.size, key = { cachedFiles[it].name }) { index ->
-                            val file = cachedFiles[index]
-                            Box(
-                                modifier = Modifier
-                                    .aspectRatio(1f)
-                                    .clip(MaterialTheme.shapes.medium)
-                                    // Tapping an image saves it to the gallery; deleting is the
-                                    // explicit ✕, so a thumbnail can no longer be thrown away by a
-                                    // stray tap.
-                                    .clickable { export(listOf(file)) },
-                            ) {
-                                AsyncImage(model = file, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                                Icon(Icons.Default.Download, stringResource(R.string.wallpaper_export),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.align(Alignment.BottomStart).padding(4.dp).size(22.dp)
-                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f), CircleShape).padding(3.dp))
-                                Icon(Icons.Default.Close, stringResource(R.string.remove),
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(22.dp)
-                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f), CircleShape).padding(3.dp)
-                                        .clickable {
-                                            WallpaperCacheManager.deleteFile(file)
-                                            cachedFiles.removeAt(index)
-                                            cacheSizeMB.floatValue = WallpaperCacheManager.getCacheSizeMB()
-                                            cacheCount.intValue = WallpaperCacheManager.getCachedFilesCount()
-                                        })
-                            }
-                        }
-                    }
-                }
-            },
-            dismissButton = {
-                if (cachedFiles.isNotEmpty()) {
-                    TextButton(onClick = { export(cachedFiles.toList()) }) {
-                        Text(stringResource(R.string.wallpaper_export_all))
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showCacheViewer = false }) { Text(stringResource(R.string.close)) }
-            },
-        )
-    }
-
-    Text(
-        text = stringResource(R.string.wallpaper_cache_size, String.format("%.1f", cacheSizeMB.floatValue), cacheCount.intValue),
-        style = MaterialTheme.typography.bodySmall,
-        color = LocalContentColor.current.copy(alpha = 0.72f),
-        modifier = Modifier.padding(start = 16.dp, top = 8.dp),
-    )
-    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-        Text(
-            text = stringResource(R.string.wallpaper_max_cache, maxSize.longValue),
-            style = MaterialTheme.typography.labelSmall,
-            color = LocalContentColor.current.copy(alpha = 0.72f),
-        )
-        Slider(
-            value = maxSize.longValue.toFloat(),
-            onValueChange = { maxSize.longValue = it.toLong() },
-            onValueChangeFinished = { SettingsCacheSizeHelper.setMaxCacheSize(context, maxSize.longValue) },
-            valueRange = 10f..500f,
-            steps = 48,
-        )
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        OutlinedButton(onClick = { showCacheViewer = true }, modifier = Modifier.weight(1f)) {
-            Text(stringResource(R.string.wallpaper_view_cache))
-        }
-        OutlinedButton(onClick = { showClearConfirm = true }, modifier = Modifier.weight(1f)) {
-            Text(stringResource(R.string.wallpaper_clear_cache), color = MaterialTheme.colorScheme.error)
-        }
-    }
-}
-
 // ── 检查更新 ──
 
 @Composable
-private fun UpdateCheckRow(context: Context, wallpaper: ImageBitmap?) {
-    val scope = rememberCoroutineScope()
-    val versionName = try {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
-    } catch (_: Exception) { "" }
-    var isCheckingUpdate by remember { mutableStateOf(false) }
-    var updateInfo by remember { mutableStateOf<dev.tsdroid.update.UpdateInfo?>(null) }
-    var updateError by remember { mutableStateOf<String?>(null) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var isLatestVersion by remember { mutableStateOf(false) }
-    var isDownloading by remember { mutableStateOf(false) }
-    var downloadProgress by remember { mutableFloatStateOf(0f) }
-    var downloadError by remember { mutableStateOf<String?>(null) }
-
-    if (showUpdateDialog && updateInfo != null) {
-        GlassDialog(
-            onDismissRequest = { if (!isDownloading) { showUpdateDialog = false } },
-            title = stringResource(R.string.update_available, updateInfo!!.versionName),
-            wallpaper = wallpaper,
-            body = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 12.dp)
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    if (isDownloading) {
-                        if (downloadProgress >= 0f) {
-                            Text("${stringResource(R.string.update_downloading)} ${(downloadProgress * 100).toInt()}%", style = MaterialTheme.typography.bodyMedium)
-                            Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
-                        } else {
-                            // Total size unknown (chunked transfer) — indeterminate progress
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.update_downloading), style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
-                        downloadError?.let {
-                            Spacer(Modifier.height(8.dp))
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        }
-                    } else {
-                        val changelog = updateInfo!!.changelog
-                        if (changelog.isBlank()) {
-                            Text(
-                                text = stringResource(R.string.update_no_changelog),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        } else {
-                            Markdown(
-                                content = changelog.take(4000),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUpdateDialog = false }) { Text(stringResource(R.string.update_later)) }
-            },
-            confirmButton = {
-                if (!isDownloading) {
-                    FilledTonalButton(onClick = {
-                        isDownloading = true
-                        downloadError = null
-                        downloadProgress = 0f
-                        scope.launch {
-                            dev.tsdroid.update.InAppUpdater.downloadAndInstall(
-                                context = context,
-                                downloadUrl = updateInfo!!.downloadUrl,
-                                onProgress = { progress ->
-                                    downloadProgress = progress.progress
-                                    if (progress.state == dev.tsdroid.update.InAppUpdater.DownloadState.FAILED) {
-                                        downloadError = progress.error
-                                        isDownloading = false
-                                    } else if (progress.state == dev.tsdroid.update.InAppUpdater.DownloadState.DONE) {
-                                        showUpdateDialog = false
-                                    }
-                                }
-                            )
-                            isDownloading = false
-                        }
-                    }) { Text(stringResource(R.string.update_download)) }
-                }
-            },
-        )
-    }
-
+private fun UpdateCheckRow() {
+    val updates = LocalAppUpdates.current
+    val state by updates.state.collectAsStateWithLifecycle()
     SettingsClickableRow(
         label = stringResource(R.string.update_check),
-        onClick = {
-            if (!isCheckingUpdate) {
-                isCheckingUpdate = true; isLatestVersion = false; updateInfo = null; updateError = null
-                scope.launch {
-                    val result = dev.tsdroid.update.UpdateChecker.checkForUpdate(versionName)
-                    updateInfo = result.update
-                    updateError = result.error
-                    if (result.update != null) showUpdateDialog = true
-                    else if (result.error == null) isLatestVersion = true
-                    isCheckingUpdate = false
-                }
-            }
-        },
+        onClick = { updates.check(manual = true) },
         trailing = {
+            val result = state.result
             when {
-                isCheckingUpdate -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                updateInfo != null -> Text(stringResource(R.string.update_found), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                updateError != null -> Text(updateError!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                isLatestVersion -> Text(stringResource(R.string.update_already_latest), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                else -> {}
+                state.checking -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                state.downloading -> Text(stringResource(R.string.update_downloading),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                result?.update != null -> Text(stringResource(R.string.update_found),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                result?.error != null -> Text(result.error, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error)
+                result != null -> Text(stringResource(R.string.update_already_latest),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
     )

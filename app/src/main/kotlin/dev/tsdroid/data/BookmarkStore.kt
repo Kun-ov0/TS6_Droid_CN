@@ -7,7 +7,10 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,13 +25,14 @@ class BookmarkStore(private val context: Context) {
         private val KEY_LAST_BOOKMARK_ADDRESS = stringPreferencesKey("last_bookmark_address")
     }
 
-    val bookmarks: Flow<List<ServerBookmark>> = context.dataStore.data.map { prefs ->
-        val json = prefs[KEY_BOOKMARKS] ?: "[]"
-        parseBookmarks(json)
-    }
+    val bookmarks: Flow<List<ServerBookmark>> = context.dataStore.data
+        .map { it[KEY_BOOKMARKS] ?: "[]" }
+        .distinctUntilChanged()
+        .map(::parseBookmarks)
+        .flowOn(Dispatchers.Default)
 
     val autoReconnect: Flow<Boolean> = context.dataStore.data.map { prefs ->
-        prefs[KEY_AUTO_RECONNECT] ?: false
+        prefs[KEY_AUTO_RECONNECT] ?: true
     }
 
     suspend fun setAutoReconnect(enabled: Boolean) {
@@ -43,10 +47,10 @@ class BookmarkStore(private val context: Context) {
         }
     }
 
-    suspend fun add(bookmark: ServerBookmark) {
+    suspend fun saveBookmark(bookmark: ServerBookmark, editingIndex: Int) {
         context.dataStore.edit { prefs ->
             val current = parseBookmarks(prefs[KEY_BOOKMARKS] ?: "[]")
-            prefs[KEY_BOOKMARKS] = serializeBookmarks(current + bookmark)
+            prefs[KEY_BOOKMARKS] = serializeBookmarks(current.withBookmark(bookmark, editingIndex))
         }
     }
 
@@ -55,21 +59,6 @@ class BookmarkStore(private val context: Context) {
             val current = parseBookmarks(prefs[KEY_BOOKMARKS] ?: "[]").toMutableList()
             if (index in current.indices) {
                 current.removeAt(index)
-                prefs[KEY_BOOKMARKS] = serializeBookmarks(current)
-            }
-        }
-    }
-
-    suspend fun replace(index: Int, bookmark: ServerBookmark) {
-        context.dataStore.edit { prefs ->
-            val current = parseBookmarks(prefs[KEY_BOOKMARKS] ?: "[]").toMutableList()
-            if (index in current.indices) {
-                // Preserve serverName and iconId from the old bookmark if not set
-                val old = current[index]
-                current[index] = bookmark.copy(
-                    serverName = bookmark.serverName ?: old.serverName,
-                    iconId = if (bookmark.iconId != 0L) bookmark.iconId else old.iconId,
-                )
                 prefs[KEY_BOOKMARKS] = serializeBookmarks(current)
             }
         }
@@ -84,6 +73,16 @@ class BookmarkStore(private val context: Context) {
 
     val lastBookmarkAddress: Flow<String> = context.dataStore.data.map { prefs ->
         prefs[KEY_LAST_BOOKMARK_ADDRESS] ?: ""
+    }
+
+    suspend fun setEmblem(index: Int, address: String, emblem: String?) {
+        context.dataStore.edit { prefs ->
+            val current = parseBookmarks(prefs[KEY_BOOKMARKS] ?: "[]").toMutableList()
+            val item = current.getOrNull(index) ?: return@edit
+            if (item.address != address) return@edit
+            current[index] = item.copy(emblem = emblem)
+            prefs[KEY_BOOKMARKS] = serializeBookmarks(current)
+        }
     }
 
     suspend fun updateServerInfo(address: String, serverName: String, iconId: Long) {
@@ -124,6 +123,7 @@ class BookmarkStore(private val context: Context) {
                     channel = obj.optionalString("channel"),
                     serverName = obj.optionalString("serverName"),
                     iconId = obj.optLong("iconId", 0L),
+                    emblem = obj.optionalString("emblem"),
                 )
             } catch (_: Exception) {
                 // A single malformed entry must not discard the user's other servers.
@@ -198,6 +198,7 @@ class BookmarkStore(private val context: Context) {
                     put("channel", bookmark.channel ?: JSONObject.NULL)
                     put("serverName", bookmark.serverName ?: JSONObject.NULL)
                     put("iconId", bookmark.iconId)
+                    bookmark.emblem?.let { put("emblem", it) }
                 },
             )
         }

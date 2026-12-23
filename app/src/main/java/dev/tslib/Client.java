@@ -14,6 +14,10 @@ package dev.tslib;
  * }</pre>
  */
 public class Client implements AutoCloseable {
+    static {
+        System.loadLibrary("tslib_jni");
+    }
+
     private final Identity identity;
     private long nativePtr;
 
@@ -319,6 +323,11 @@ public class Client implements AutoCloseable {
         nativeSetNickname(nativePtr, nickname);
     }
 
+    public void setAvatarHash(String digest) {
+        checkNotClosed();
+        nativeSetAvatarHash(nativePtr, digest);
+    }
+
     /**
      * Set our own away state, i.e. the desktop client's "status" menu entry.
      *
@@ -475,6 +484,7 @@ public class Client implements AutoCloseable {
     private static native void nativeSyncState(long ptr);
     private static native void nativeSetInputMuted(long ptr, boolean muted);
     private static native void nativeSetNickname(long ptr, String nickname);
+    private static native void nativeSetAvatarHash(long ptr, String digest);
     private static native void nativeSetAway(long ptr, boolean away, String message);
     private static native void nativeSendAudio(long ptr, byte[] data, int codec);
     private static native void nativeDownloadFile(long ptr, long channelId, String path);

@@ -6,11 +6,19 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.tsdroid.data.Appearance
+import dev.tsdroid.data.SettingsStore
 import kotlin.math.roundToInt
 
 private val AppTypography = Typography(
@@ -70,23 +78,21 @@ private fun hslToColor(h: Float, s: Float, l: Float): Color {
 }
 
 fun generateColorScheme(seed: Color, isDark: Boolean): androidx.compose.material3.ColorScheme {
-    val (h, s, l) = seed.hsl()
-    val primary = seed
-    val onPrimary = if (l > 0.5f) Color.Black else Color.White
+    val (h, s) = seed.hsl()
     val primaryContainer = hslToColor(h, (s * 0.7f).coerceAtMost(1f), if (isDark) 0.3f else 0.85f)
-    val onPrimaryContainer = if (isDark) hslToColor(h, 0.6f, 0.9f) else hslToColor(h, 0.8f, 0.15f)
+    val onPrimaryContainer = if (isDark) hslToColor(h, minOf(s, 0.6f), 0.9f) else hslToColor(h, minOf(s, 0.8f), 0.15f)
 
     val secH = (h + 30f) % 360f
     val secondary = hslToColor(secH, (s * 0.6f).coerceAtMost(1f), if (isDark) 0.7f else 0.45f)
     val onSecondary = if (isDark) Color.Black else Color.White
     val secondaryContainer = hslToColor(secH, (s * 0.5f).coerceAtMost(1f), if (isDark) 0.25f else 0.9f)
-    val onSecondaryContainer = if (isDark) hslToColor(secH, 0.5f, 0.85f) else hslToColor(secH, 0.7f, 0.15f)
+    val onSecondaryContainer = if (isDark) hslToColor(secH, minOf(s, 0.5f), 0.85f) else hslToColor(secH, minOf(s, 0.7f), 0.15f)
 
     val terH = (h + 60f) % 360f
     val tertiary = hslToColor(terH, (s * 0.5f).coerceAtMost(1f), if (isDark) 0.7f else 0.5f)
     val onTertiary = if (isDark) Color.Black else Color.White
     val tertiaryContainer = hslToColor(terH, (s * 0.4f).coerceAtMost(1f), if (isDark) 0.25f else 0.9f)
-    val onTertiaryContainer = if (isDark) hslToColor(terH, 0.4f, 0.85f) else hslToColor(terH, 0.6f, 0.15f)
+    val onTertiaryContainer = if (isDark) hslToColor(terH, minOf(s, 0.4f), 0.85f) else hslToColor(terH, minOf(s, 0.6f), 0.15f)
 
     val surface = if (isDark) Color(0xFF1C1B1F) else Color(0xFFFFFBFE)
     val onSurface = if (isDark) Color(0xFFE6E1E5) else Color(0xFF1C1B1F)
@@ -96,7 +102,7 @@ fun generateColorScheme(seed: Color, isDark: Boolean): androidx.compose.material
     return if (isDark) {
         darkColorScheme(
             primary = hslToColor(h, (s * 0.8f).coerceAtMost(1f), 0.8f),
-            onPrimary = hslToColor(h, 0.6f, 0.2f),
+            onPrimary = hslToColor(h, minOf(s, 0.6f), 0.2f),
             primaryContainer = primaryContainer,
             onPrimaryContainer = onPrimaryContainer,
             secondary = secondary,
@@ -170,21 +176,39 @@ fun generateColorScheme(seed: Color, isDark: Boolean): androidx.compose.material
     }
 }
 
+val LocalAppearance = staticCompositionLocalOf { Appearance() }
+val LocalNightMode = staticCompositionLocalOf { false }
+
 @Composable
 fun TsDroidTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    seedColor: Color? = null,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme = if (seedColor != null) {
-        generateColorScheme(seedColor, darkTheme)
-    } else {
-        generateColorScheme(Color(0xFF6750A4), darkTheme)
+    val context = LocalContext.current
+    val prefs by remember(context) { SettingsStore(context).appearance }
+        .collectAsStateWithLifecycle(initialValue = Appearance())
+    val dark = when (prefs.mode) { 1 -> false; 2 -> true; else -> darkTheme }
+    val scheme = remember(dark, prefs.accent) {
+        val base = generateColorScheme(Color(prefs.accent.light), dark)
+        val primary = Color(if (dark) prefs.accent.dark else prefs.accent.light)
+        val bg = if (dark) Color(0xFF101620) else Color(0xFFF4F6FB)
+        val card = if (dark) Color(0xFF1C2533) else Color.White
+        val ink = if (dark) Color(0xFFF0F5FF) else Color(0xFF16203A)
+        base.copy(
+            primary = primary,
+            onPrimary = if (primary.luminance() > 0.18f) Color(0xFF061326) else Color.White,
+            primaryContainer = androidx.compose.ui.graphics.lerp(card, primary, if (dark) .19f else .13f),
+            onPrimaryContainer = ink,
+            background = bg, surface = bg, surfaceContainer = card,
+            onBackground = ink, onSurface = ink,
+            surfaceContainerLow = card, surfaceContainerLowest = bg,
+            surfaceContainerHigh = if (dark) Color(0xFF263346) else Color(0xFFEBF0F9),
+            surfaceContainerHighest = if (dark) Color(0xFF304059) else Color(0xFFE2EAF6),
+            onSurfaceVariant = if (dark) Color(0xFFA9BBD3) else Color(0xFF59667C),
+            outlineVariant = if (dark) Color(0xFF334257) else Color(0xFFDFE5EF),
+        )
     }
-
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = AppTypography,
-        content = content,
-    )
+    CompositionLocalProvider(LocalAppearance provides prefs, LocalNightMode provides dark) {
+        MaterialTheme(colorScheme = scheme, typography = AppTypography, content = content)
+    }
 }

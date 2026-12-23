@@ -1,6 +1,11 @@
 package dev.tsdroid.ui.component
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.graphicsLayer
+import dev.tsdroid.ui.theme.LocalAppearance
 import androidx.compose.animation.core.animate
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,7 +46,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -91,25 +95,12 @@ fun GlassOverlayHost(state: GlassOverlayHostState) {
     state.content?.invoke()
 }
 
-/**
- * A dialog drawn inside the screen it belongs to instead of in a window of its own.
- *
- * Android gives `Dialog` — and so `AlertDialog`, a `DropdownMenu` and a `ModalBottomSheet` — its own
- * window. The wallpaper is painted in the activity's window, so nothing inside a dialog window has a
- * backdrop to blur: those surfaces could only ever be opaque slabs. This one is the same frosted
- * material as the cards, over a dimming scrim that is part of the composition, which is what lets it
- * blur what is really behind it.
- *
- * Compose it inside an `if` to own its lifetime. It renders through [LocalGlassOverlayHost] when the
- * surrounding screen provides one — recommended, it then covers the whole screen, floating bar
- * included — and in place otherwise.
- */
+
 @Composable
 fun GlassDialog(
     onDismissRequest: () -> Unit,
     title: String,
     modifier: Modifier = Modifier,
-    wallpaper: ImageBitmap? = null,
     shape: Shape = RoundedCornerShape(28.dp),
     zIndex: Float = 4f,
     /** Shown between the title and the buttons: a list, a tree, text fields — anything. */
@@ -123,7 +114,6 @@ fun GlassDialog(
             onDismissRequest = onDismissRequest,
             title = title,
             modifier = modifier,
-            wallpaper = wallpaper,
             shape = shape,
             zIndex = zIndex,
             body = body,
@@ -141,7 +131,6 @@ fun GlassDialog(
                 onDismissRequest = onDismissRequest,
                 title = title,
                 modifier = modifier,
-                wallpaper = wallpaper,
                 shape = shape,
                 zIndex = zIndex,
                 body = body,
@@ -154,11 +143,20 @@ fun GlassDialog(
 }
 
 @Composable
+private fun rememberEntrance(): Animatable<Float, androidx.compose.animation.core.AnimationVector1D> {
+    val reduced = LocalAppearance.current.reducedMotion
+    val progress = remember(reduced) { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(progress) {
+        if (!reduced) progress.animateTo(1f, tween(210))
+    }
+    return progress
+}
+
+@Composable
 private fun GlassDialogPanel(
     onDismissRequest: () -> Unit,
     title: String,
     modifier: Modifier,
-    wallpaper: ImageBitmap?,
     shape: Shape,
     zIndex: Float,
     body: (@Composable ColumnScope.() -> Unit)?,
@@ -166,12 +164,14 @@ private fun GlassDialogPanel(
     confirmButton: @Composable () -> Unit,
 ) {
     // Without this a dialog the user cannot dismiss with the back gesture is a trap.
+    val entrance = rememberEntrance()
     BackHandler(enabled = true) { onDismissRequest() }
 
     Box(modifier = modifier.fillMaxSize().zIndex(zIndex)) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer { alpha = entrance.value }
                 .background(Color.Black.copy(alpha = 0.42f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -179,12 +179,16 @@ private fun GlassDialogPanel(
                     onClick = onDismissRequest,
                 ),
         )
-        LiquidGlassPanel(
+        AppPanel(
             modifier = Modifier
                 .align(Alignment.Center)
                 .padding(horizontal = 24.dp)
-                .widthIn(max = 420.dp),
-            wallpaper = wallpaper,
+                .widthIn(max = 420.dp)
+                .graphicsLayer {
+                    alpha = entrance.value
+                    scaleX = .94f + .06f * entrance.value
+                    scaleY = scaleX
+                },
             shape = shape,
             elevation = 10.dp,
             contentPadding = PaddingValues(0.dp),
@@ -208,34 +212,23 @@ private fun GlassDialogPanel(
     }
 }
 
-/**
- * A bottom sheet in the app's frosted material.
- *
- * Material's `ModalBottomSheet` opens a window of its own, so — exactly like `AlertDialog` — there
- * is no wallpaper inside it to blur and it can only ever be an opaque slab. This draws the same
- * [LiquidGlassPanel] the dialogs use, anchored to the bottom edge, and routes through
- * [LocalGlassOverlayHost] so it covers the floating bars too.
- *
- * Compose it inside an `if` to own its lifetime. Drag down (or tap the scrim, or use the back
- * gesture) to dismiss.
- */
+
 @Composable
 fun GlassBottomSheet(
     onDismissRequest: () -> Unit,
-    wallpaper: ImageBitmap? = null,
     modifier: Modifier = Modifier,
     zIndex: Float = 4f,
     body: @Composable ColumnScope.() -> Unit,
 ) {
     val host = LocalGlassOverlayHost.current
     if (host == null) {
-        GlassBottomSheetPanel(onDismissRequest, wallpaper, modifier, zIndex, body)
+        GlassBottomSheetPanel(onDismissRequest, modifier, zIndex, body)
         return
     }
 
     SideEffect {
         host.show {
-            GlassBottomSheetPanel(onDismissRequest, wallpaper, modifier, zIndex, body)
+            GlassBottomSheetPanel(onDismissRequest, modifier, zIndex, body)
         }
     }
     DisposableEffect(host) { onDispose { host.clear() } }
@@ -244,11 +237,11 @@ fun GlassBottomSheet(
 @Composable
 private fun GlassBottomSheetPanel(
     onDismissRequest: () -> Unit,
-    wallpaper: ImageBitmap?,
     modifier: Modifier,
     zIndex: Float,
     body: @Composable ColumnScope.() -> Unit,
 ) {
+    val entrance = rememberEntrance()
     BackHandler(enabled = true) { onDismissRequest() }
 
     // Drag-to-dismiss. The offset is plain state while the finger is down (the sheet has to track
@@ -260,6 +253,7 @@ private fun GlassBottomSheetPanel(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer { alpha = entrance.value }
                 .background(Color.Black.copy(alpha = 0.42f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -267,10 +261,14 @@ private fun GlassBottomSheetPanel(
                     onClick = onDismissRequest,
                 ),
         )
-        LiquidGlassPanel(
+        AppPanel(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .graphicsLayer {
+                    alpha = entrance.value
+                    translationY = (1f - entrance.value) * size.height * .24f
+                }
                 .offset { IntOffset(0, dragOffset.roundToInt()) }
                 .draggable(
                     orientation = Orientation.Vertical,
@@ -289,7 +287,6 @@ private fun GlassBottomSheetPanel(
                         }
                     },
                 ),
-            wallpaper = wallpaper,
             // Only the top corners are rounded: the panel meets the bottom edge of the screen.
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             elevation = 10.dp,
